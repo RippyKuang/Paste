@@ -1,0 +1,34 @@
+# Rust
+rust/target/
+**/*.rs.bk
+*.pdb
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/.pub-cache/
+app/linux/flutter/ephemeral/
+app/macos/Flutter/ephemeral/
+app/windows/flutter/ephemeral/
+app/android/.gradle/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+
+# Local vaults, test fixtures & secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+credentials.json
+token.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

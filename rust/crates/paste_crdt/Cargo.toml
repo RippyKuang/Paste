@@ -1,0 +1,14 @@
+[package]
+name = "paste_crdt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+paste_model = { path = "../paste_model" }
+loro.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true

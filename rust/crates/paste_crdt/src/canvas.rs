@@ -1,0 +1,538 @@
+use crate::catalog::{val_bool, val_bytes, val_f32, val_i64, val_str};
+use anyhow::{Result, anyhow};
+use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
+use paste_model::{
+    CanvasSizeMode, CanvasState, Highlight, ImageBlock, NoteBlock, NoteFormat, NoteStyle,
+    PaperBackground, RectPt, SheetConfig, SpatialAnchor, Stroke, StrokeTool, StrokeTransform,
+    decode_stroke_points, encode_stroke_points, now_ms,
+};
+
+/// Per-paper spatial canvas CRDT document.
+/// - Strokes: atomic per-stroke LoroMap entries with compact quantized binary point blobs.
+/// - Notes: nested `LoroText` (Fugue CRDT) so concurrent Desktop + Tablet edits merge cleanly.
+/// - Images & Highlights: anchored in page-local PDF points (`pt`).
+pub struct CanvasCrdt {
+    item_id: String,
+    doc: LoroDoc,
+}
+
+impl CanvasCrdt {
+    pub fn new(item_id: String) -> Self {
+        let doc = LoroDoc::new();
+        Self { item_id, doc }
+    }
+
+    pub fn with_peer_id(item_id: String, peer_id: u64) -> Result<Self> {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer_id)
+            .map_err(|e| anyhow!("failed to set canvas peer_id: {e}"))?;
+        Ok(Self { item_id, doc })
+    }
+
+    pub fn from_bytes(item_id: String, bytes: &[u8]) -> Result<Self> {
+        let doc = LoroDoc::new();
+        if !bytes.is_empty() {
+            doc.import(bytes)
+                .map_err(|e| anyhow!("failed to import canvas crdt: {e}"))?;
+        }
+        Ok(Self { item_id, doc })
+    }
+
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    pub fn import_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if !bytes.is_empty() {
+            self.doc
+                .import(bytes)
+                .map_err(|e| anyhow!("failed to import canvas updates: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn export_snapshot(&self) -> Result<Vec<u8>> {
+        self.doc
+            .export(ExportMode::Snapshot)
+            .map_err(|e| anyhow!("failed to export canvas snapshot: {e}"))
+    }
+
+    pub fn export_updates_since(&self, vv: &VersionVector) -> Result<Vec<u8>> {
+        self.doc
+            .export(ExportMode::updates(vv))
+            .map_err(|e| anyhow!("failed to export canvas updates: {e}"))
+    }
+
+    pub fn version_vector(&self) -> VersionVector {
+        self.doc.oplog_vv()
+    }
+
+    // ---- Sheet Config (Customizable Canvas Size & Margin Layout) ----
+
+    pub fn set_sheet_config(&self, cfg: &SheetConfig) -> Result<()> {
+        let map = self.doc.get_map("sheet_config");
+        map.insert("sizeMode", serde_json::to_string(&cfg.size_mode)?)?;
+        map.insert("presetName", cfg.preset_name.as_str())?;
+        map.insert("customWidthPt", cfg.custom_width_pt as f64)?;
+        map.insert("customHeightPt", cfg.custom_height_pt as f64)?;
+        map.insert("pdfAnchorXRatio", cfg.pdf_anchor_x_ratio as f64)?;
+        map.insert("leftMarginPt", cfg.left_margin_pt as f64)?;
+        map.insert("rightMarginPt", cfg.right_margin_pt as f64)?;
+        map.insert("topMarginPt", cfg.top_margin_pt as f64)?;
+        map.insert("bottomMarginPt", cfg.bottom_margin_pt as f64)?;
+        map.insert("pageGapPt", cfg.page_gap_pt as f64)?;
+        map.insert("bgPattern", serde_json::to_string(&cfg.bg_pattern)?)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn get_sheet_config(&self) -> SheetConfig {
+        let map = self.doc.get_map("sheet_config");
+        let mut cfg = SheetConfig::default();
+        if let LoroValue::Map(m) = map.get_deep_value() {
+            if let Some(s) = val_str(m.get("sizeMode")) {
+                if let Ok(mode) = serde_json::from_str::<CanvasSizeMode>(&s) {
+                    cfg.size_mode = mode;
+                }
+            }
+            if let Some(s) = val_str(m.get("presetName")) {
+                cfg.preset_name = s;
+            }
+            if let Some(v) = val_f32(m.get("customWidthPt")) {
+                cfg.custom_width_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("customHeightPt")) {
+                cfg.custom_height_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("pdfAnchorXRatio")) {
+                cfg.pdf_anchor_x_ratio = v;
+            }
+            if let Some(v) = val_f32(m.get("leftMarginPt")) {
+                cfg.left_margin_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("rightMarginPt")) {
+                cfg.right_margin_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("topMarginPt")) {
+                cfg.top_margin_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("bottomMarginPt")) {
+                cfg.bottom_margin_pt = v;
+            }
+            if let Some(v) = val_f32(m.get("pageGapPt")) {
+                cfg.page_gap_pt = v;
+            }
+            if let Some(s) = val_str(m.get("bgPattern")) {
+                if let Ok(pat) = serde_json::from_str::<PaperBackground>(&s) {
+                    cfg.bg_pattern = pat;
+                }
+            }
+        }
+        cfg
+    }
+
+    // ---- Document Typst Preamble ----
+
+    pub fn set_preamble(&self, preamble: &str) -> Result<()> {
+        let text = self.doc.get_text("preamble");
+        text.update(preamble, Default::default())
+            .map_err(|e| anyhow!("failed to update preamble text: {e}"))?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn get_preamble(&self) -> String {
+        self.doc.get_text("preamble").to_string()
+    }
+
+    // ---- Vector Ink Strokes ----
+
+    pub fn upsert_stroke(&self, stroke: &Stroke) -> Result<()> {
+        let strokes = self.doc.get_map("strokes");
+        let entry = strokes.ensure_mergeable_map(&stroke.id)?;
+        entry.insert("id", stroke.id.as_str())?;
+        entry.insert("pageIndex", stroke.page_index as i64)?;
+        entry.insert("tool", serde_json::to_string(&stroke.tool)?)?;
+        entry.insert("colorArgb", stroke.color_argb as i64)?;
+        entry.insert("baseWidthPt", stroke.base_width_pt as f64)?;
+        entry.insert("opacity", stroke.opacity as f64)?;
+        let blob = encode_stroke_points(&stroke.points);
+        entry.insert("pointsBlob", LoroValue::Binary(blob.into()))?;
+        entry.insert("bboxJson", serde_json::to_string(&stroke.bbox)?)?;
+        entry.insert("transformJson", serde_json::to_string(&stroke.transform)?)?;
+        entry.insert("zIndex", stroke.z_index as i64)?;
+        entry.insert("createdAt", stroke.created_at)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn update_stroke_transform(&self, stroke_id: &str, transform: StrokeTransform) -> Result<()> {
+        let strokes = self.doc.get_map("strokes");
+        let entry = strokes.ensure_mergeable_map(stroke_id)?;
+        entry.insert("transformJson", serde_json::to_string(&transform)?)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn delete_stroke(&self, stroke_id: &str) -> Result<()> {
+        let strokes = self.doc.get_map("strokes");
+        strokes.delete(stroke_id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    // ---- PDF Highlights ----
+
+    pub fn upsert_highlight(&self, h: &Highlight) -> Result<()> {
+        let map = self.doc.get_map("highlights");
+        let entry = map.ensure_mergeable_map(&h.id)?;
+        entry.insert("id", h.id.as_str())?;
+        entry.insert("pageIndex", h.page_index as i64)?;
+        entry.insert("rectsJson", serde_json::to_string(&h.rects)?)?;
+        entry.insert("selectedText", h.selected_text.as_str())?;
+        entry.insert("colorArgb", h.color_argb as i64)?;
+        match &h.linked_note_id {
+            Some(nid) => entry.insert("linkedNoteId", nid.as_str())?,
+            None => entry.insert("linkedNoteId", LoroValue::Null)?,
+        }
+        entry.insert("createdAt", h.created_at)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn delete_highlight(&self, highlight_id: &str) -> Result<()> {
+        let map = self.doc.get_map("highlights");
+        map.delete(highlight_id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    // ---- Markdown & Typst Spatial Note Blocks ----
+
+    pub fn upsert_note(&self, note: &NoteBlock) -> Result<()> {
+        let notes = self.doc.get_map("notes");
+        let entry = notes.ensure_mergeable_map(&note.id)?;
+        entry.insert("id", note.id.as_str())?;
+        entry.insert("format", serde_json::to_string(&note.format)?)?;
+        entry.insert("anchorJson", serde_json::to_string(&note.anchor)?)?;
+        entry.insert("styleJson", serde_json::to_string(&note.style)?)?;
+        entry.insert("createdAt", note.created_at)?;
+        entry.insert("updatedAt", now_ms())?;
+
+        // Nested Fugue Text CRDT for character-level conflict-free merging!
+        let text = entry.ensure_mergeable_text("content")?;
+        text.update(&note.content, Default::default())
+            .map_err(|e| anyhow!("failed to update note content CRDT: {e}"))?;
+
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn update_note_anchor(&self, note_id: &str, anchor: &SpatialAnchor) -> Result<()> {
+        let notes = self.doc.get_map("notes");
+        let entry = notes.ensure_mergeable_map(note_id)?;
+        entry.insert("anchorJson", serde_json::to_string(anchor)?)?;
+        entry.insert("updatedAt", now_ms())?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn update_note_content(&self, note_id: &str, content: &str) -> Result<()> {
+        let notes = self.doc.get_map("notes");
+        let entry = notes.ensure_mergeable_map(note_id)?;
+        let text = entry.ensure_mergeable_text("content")?;
+        text.update(content, Default::default())
+            .map_err(|e| anyhow!("failed to update note text: {e}"))?;
+        entry.insert("updatedAt", now_ms())?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn delete_note(&self, note_id: &str) -> Result<()> {
+        let notes = self.doc.get_map("notes");
+        notes.delete(note_id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    // ---- Visual Image Blocks ----
+
+    pub fn upsert_image(&self, img: &ImageBlock) -> Result<()> {
+        let images = self.doc.get_map("images");
+        let entry = images.ensure_mergeable_map(&img.id)?;
+        entry.insert("id", img.id.as_str())?;
+        entry.insert("imgSha256", img.img_sha256.as_str())?;
+        entry.insert("ext", img.ext.as_str())?;
+        entry.insert("pageIndex", img.page_index as i64)?;
+        entry.insert("xPt", img.x_pt as f64)?;
+        entry.insert("yPt", img.y_pt as f64)?;
+        entry.insert("widthPt", img.width_pt as f64)?;
+        entry.insert("heightPt", img.height_pt as f64)?;
+        entry.insert("rotationDeg", img.rotation_deg as f64)?;
+        entry.insert("caption", img.caption.as_str())?;
+        match &img.target_rect {
+            Some(r) => entry.insert("targetRectJson", serde_json::to_string(r)?)?,
+            None => entry.insert("targetRectJson", LoroValue::Null)?,
+        }
+        entry.insert("showConnector", img.show_connector)?;
+        entry.insert("zIndex", img.z_index as i64)?;
+        entry.insert("createdAt", img.created_at)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn delete_image(&self, image_id: &str) -> Result<()> {
+        let images = self.doc.get_map("images");
+        images.delete(image_id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    // ---- Snapshot Materialization ----
+
+    pub fn snapshot(&self) -> CanvasState {
+        let mut strokes = Vec::new();
+        if let LoroValue::Map(m) = self.doc.get_map("strokes").get_deep_value() {
+            for (k, v) in m.iter() {
+                let LoroValue::Map(sm) = v else { continue };
+                let Some(blob) = val_bytes(sm.get("pointsBlob")) else {
+                    continue;
+                };
+                let Ok(points) = decode_stroke_points(&blob) else {
+                    continue;
+                };
+                let bbox = val_str(sm.get("bboxJson"))
+                    .and_then(|s| serde_json::from_str::<RectPt>(&s).ok())
+                    .unwrap_or_else(|| Stroke::compute_bbox(&points, 2.0));
+                let transform = val_str(sm.get("transformJson"))
+                    .and_then(|s| serde_json::from_str::<StrokeTransform>(&s).ok())
+                    .unwrap_or_default();
+                let tool = val_str(sm.get("tool"))
+                    .and_then(|s| serde_json::from_str::<StrokeTool>(&s).ok())
+                    .unwrap_or_default();
+                strokes.push(Stroke {
+                    id: val_str(sm.get("id")).unwrap_or_else(|| k.clone()),
+                    page_index: val_i64(sm.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    tool,
+                    color_argb: val_i64(sm.get("colorArgb")).unwrap_or(0xFF1F2937) as u32,
+                    base_width_pt: val_f32(sm.get("baseWidthPt")).unwrap_or(2.0),
+                    opacity: val_f32(sm.get("opacity")).unwrap_or(1.0),
+                    points,
+                    bbox,
+                    transform,
+                    z_index: val_i64(sm.get("zIndex")).unwrap_or(0) as i32,
+                    created_at: val_i64(sm.get("createdAt")).unwrap_or(0),
+                });
+            }
+        }
+        strokes.sort_by_key(|s| (s.z_index, s.created_at));
+
+        let mut highlights = Vec::new();
+        if let LoroValue::Map(m) = self.doc.get_map("highlights").get_deep_value() {
+            for (k, v) in m.iter() {
+                let LoroValue::Map(hm) = v else { continue };
+                let rects = val_str(hm.get("rectsJson"))
+                    .and_then(|s| serde_json::from_str::<Vec<RectPt>>(&s).ok())
+                    .unwrap_or_default();
+                highlights.push(Highlight {
+                    id: val_str(hm.get("id")).unwrap_or_else(|| k.clone()),
+                    page_index: val_i64(hm.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    rects,
+                    selected_text: val_str(hm.get("selectedText")).unwrap_or_default(),
+                    color_argb: val_i64(hm.get("colorArgb")).unwrap_or(0x66FDE047) as u32,
+                    linked_note_id: val_str(hm.get("linkedNoteId")),
+                    created_at: val_i64(hm.get("createdAt")).unwrap_or(0),
+                });
+            }
+        }
+        highlights.sort_by_key(|h| h.created_at);
+
+        let mut notes = Vec::new();
+        if let LoroValue::Map(m) = self.doc.get_map("notes").get_deep_value() {
+            for (k, v) in m.iter() {
+                let LoroValue::Map(nm) = v else { continue };
+                let format = val_str(nm.get("format"))
+                    .and_then(|s| serde_json::from_str::<NoteFormat>(&s).ok())
+                    .unwrap_or_default();
+                let anchor = val_str(nm.get("anchorJson"))
+                    .and_then(|s| serde_json::from_str::<SpatialAnchor>(&s).ok())
+                    .unwrap_or(SpatialAnchor {
+                        page_index: 0,
+                        x_pt: 540.0,
+                        y_pt: 80.0,
+                        width_pt: 320.0,
+                        target_rect: None,
+                        show_connector: true,
+                    });
+                let style = val_str(nm.get("styleJson"))
+                    .and_then(|s| serde_json::from_str::<NoteStyle>(&s).ok())
+                    .unwrap_or_default();
+                notes.push(NoteBlock {
+                    id: val_str(nm.get("id")).unwrap_or_else(|| k.clone()),
+                    format,
+                    anchor,
+                    content: val_str(nm.get("content")).unwrap_or_default(),
+                    style,
+                    created_at: val_i64(nm.get("createdAt")).unwrap_or(0),
+                    updated_at: val_i64(nm.get("updatedAt")).unwrap_or(0),
+                });
+            }
+        }
+        notes.sort_by_key(|n| (n.style.z_index, n.created_at));
+
+        let mut images = Vec::new();
+        if let LoroValue::Map(m) = self.doc.get_map("images").get_deep_value() {
+            for (k, v) in m.iter() {
+                let LoroValue::Map(im) = v else { continue };
+                let target_rect = val_str(im.get("targetRectJson"))
+                    .and_then(|s| serde_json::from_str::<RectPt>(&s).ok());
+                images.push(ImageBlock {
+                    id: val_str(im.get("id")).unwrap_or_else(|| k.clone()),
+                    img_sha256: val_str(im.get("imgSha256")).unwrap_or_default(),
+                    ext: val_str(im.get("ext")).unwrap_or_else(|| "png".into()),
+                    page_index: val_i64(im.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    x_pt: val_f32(im.get("xPt")).unwrap_or(540.0),
+                    y_pt: val_f32(im.get("yPt")).unwrap_or(80.0),
+                    width_pt: val_f32(im.get("widthPt")).unwrap_or(280.0),
+                    height_pt: val_f32(im.get("heightPt")).unwrap_or(180.0),
+                    rotation_deg: val_f32(im.get("rotationDeg")).unwrap_or(0.0),
+                    caption: val_str(im.get("caption")).unwrap_or_default(),
+                    target_rect,
+                    show_connector: val_bool(im.get("showConnector")).unwrap_or(true),
+                    z_index: val_i64(im.get("zIndex")).unwrap_or(5) as i32,
+                    created_at: val_i64(im.get("createdAt")).unwrap_or(0),
+                });
+            }
+        }
+        images.sort_by_key(|i| (i.z_index, i.created_at));
+
+        CanvasState {
+            item_id: self.item_id.clone(),
+            sheet_config: self.get_sheet_config(),
+            preamble: self.get_preamble(),
+            strokes,
+            highlights,
+            notes,
+            images,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paste_model::StrokePoint;
+
+    #[test]
+    fn concurrent_tablet_ink_and_desktop_typst_note_merge_losslessly() {
+        let tablet = CanvasCrdt::with_peer_id("paper_1".into(), 10).unwrap();
+        let desktop = CanvasCrdt::with_peer_id("paper_1".into(), 20).unwrap();
+
+        // Initial shared Typst derivation note
+        let base_note = NoteBlock {
+            id: "n1".into(),
+            format: NoteFormat::Typst,
+            anchor: SpatialAnchor {
+                page_index: 0,
+                x_pt: 550.0,
+                y_pt: 120.0,
+                width_pt: 340.0,
+                target_rect: Some(RectPt::new(100.0, 120.0, 300.0, 40.0)),
+                show_connector: true,
+            },
+            content: "= ELBO Derivation\n$ log p(x) >= E_q[log p(x, z) - log q(z|x)] $".into(),
+            style: NoteStyle::default(),
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        desktop.upsert_note(&base_note).unwrap();
+        let snap = desktop.export_snapshot().unwrap();
+        tablet.import_bytes(&snap).unwrap();
+
+        let vv_d = desktop.version_vector();
+        let vv_t = tablet.version_vector();
+
+        // Offline: Tablet sketches a pressure-sensitive ink stroke AND appends a remark to the note
+        let pts = vec![
+            StrokePoint {
+                x: 120.0,
+                y: 130.0,
+                pressure: 0.4,
+                tilt_x: 0.1,
+                tilt_y: 0.0,
+                dt_ms: 0,
+            },
+            StrokePoint {
+                x: 540.0,
+                y: 140.0,
+                pressure: 0.85,
+                tilt_x: 0.15,
+                tilt_y: -0.05,
+                dt_ms: 12,
+            },
+        ];
+        tablet
+            .upsert_stroke(&Stroke {
+                id: "s_pad_1".into(),
+                page_index: 0,
+                tool: StrokeTool::Fountain,
+                color_argb: 0xFFDC2626,
+                base_width_pt: 2.2,
+                opacity: 1.0,
+                bbox: Stroke::compute_bbox(&pts, 2.5),
+                points: pts,
+                transform: StrokeTransform::default(),
+                z_index: 20,
+                created_at: 2000,
+            })
+            .unwrap();
+        tablet
+            .update_note_content(
+                "n1",
+                "= ELBO Derivation\n$ log p(x) >= E_q[log p(x, z) - log q(z|x)] $\n// Check Jensen inequality",
+            )
+            .unwrap();
+
+        // Offline: Desktop prepends a title note AND pastes an architecture image
+        desktop
+            .update_note_content(
+                "n1",
+                "= Eq. (3) ELBO Derivation\n$ log p(x) >= E_q[log p(x, z) - log q(z|x)] $",
+            )
+            .unwrap();
+        desktop
+            .upsert_image(&ImageBlock {
+                id: "img_1".into(),
+                img_sha256: "abc123".into(),
+                ext: "png".into(),
+                page_index: 0,
+                x_pt: 550.0,
+                y_pt: 320.0,
+                width_pt: 300.0,
+                height_pt: 180.0,
+                rotation_deg: 0.0,
+                caption: "U-Net architecture".into(),
+                target_rect: None,
+                show_connector: false,
+                z_index: 5,
+                created_at: 2100,
+            })
+            .unwrap();
+
+        // Exchange append-only deltas
+        let upd_d = desktop.export_updates_since(&vv_d).unwrap();
+        let upd_t = tablet.export_updates_since(&vv_t).unwrap();
+        desktop.import_bytes(&upd_t).unwrap();
+        tablet.import_bytes(&upd_d).unwrap();
+
+        let state_d = desktop.snapshot();
+        let state_t = tablet.snapshot();
+        assert_eq!(state_d.strokes.len(), 1);
+        assert_eq!(state_t.strokes.len(), 1);
+        assert_eq!(state_d.images.len(), 1);
+        assert_eq!(state_t.images.len(), 1);
+        assert_eq!(state_d.notes[0].content, state_t.notes[0].content);
+        assert!(state_d.notes[0].content.contains("Eq. (3)"));
+        assert!(state_d.notes[0].content.contains("Check Jensen inequality"));
+    }
+}

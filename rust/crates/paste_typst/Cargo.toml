@@ -1,0 +1,23 @@
+[package]
+name = "paste_typst"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+paste_model = { path = "../paste_model" }
+typst = "0.15"
+typst-layout = "0.15"
+typst-render = "0.15"
+typst-pdf = "0.15"
+typst-assets = { version = "0.15", features = ["fonts"] }
+mitex = "0.2"
+fontdb = "0.23"
+lru.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+chrono.workspace = true

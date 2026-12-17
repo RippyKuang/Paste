@@ -1,0 +1,687 @@
+use anyhow::Result;
+use paste_model::{
+    Collection, CollectionTreeNode, DocLink, FilterQuery, Item, NoteBlock, SearchHit, SmartFilter,
+    Tag,
+};
+use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// Materialized local SQLite + FTS5 projection cache.
+/// Never synced directly to cloud; deterministically rebuilt from CRDT state.
+pub struct IndexDb {
+    conn: Connection,
+}
+
+impl IndexDb {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS collections (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                color TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS items (
+                id TEXT PRIMARY KEY,
+                pdf_sha256 TEXT,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                citekey TEXT NOT NULL DEFAULT '',
+                item_type TEXT NOT NULL DEFAULT 'article',
+                title TEXT NOT NULL,
+                authors_json TEXT NOT NULL DEFAULT '[]',
+                authors_text TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                venue TEXT NOT NULL DEFAULT '',
+                doi TEXT,
+                arxiv_id TEXT,
+                abstract_text TEXT NOT NULL DEFAULT '',
+                url TEXT,
+                reading_status TEXT NOT NULL DEFAULT 'unread',
+                starred INTEGER NOT NULL DEFAULT 0,
+                rating INTEGER NOT NULL DEFAULT 0,
+                extra_bibtex TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS collection_items (
+                collection_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                PRIMARY KEY (collection_id, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_col_items_item ON collection_items(item_id);
+
+            CREATE TABLE IF NOT EXISTS tags (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS item_tags (
+                item_id TEXT NOT NULL,
+                tag_id TEXT NOT NULL,
+                PRIMARY KEY (item_id, tag_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+
+            CREATE TABLE IF NOT EXISTS smart_filters (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                query_json TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS doc_links (
+                id TEXT PRIMARY KEY,
+                src_item_id TEXT NOT NULL,
+                src_block_id TEXT,
+                dst_item_id TEXT NOT NULL,
+                dst_page INTEGER,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_doc_links_src ON doc_links(src_item_id);
+            CREATE INDEX IF NOT EXISTS idx_doc_links_dst ON doc_links(dst_item_id);
+
+            CREATE TABLE IF NOT EXISTS notes_index (
+                block_id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                format TEXT NOT NULL,
+                content TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_notes_item ON notes_index(item_id);
+
+            CREATE TABLE IF NOT EXISTS pdf_text_pages (
+                item_id TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                text_content TEXT NOT NULL,
+                PRIMARY KEY (item_id, page_index)
+            );
+
+            -- FTS5 virtual tables (trigram supports seamless Chinese + English substring matching)
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_library USING fts5(
+                item_id UNINDEXED,
+                title,
+                authors,
+                venue,
+                citekey,
+                abstract_text,
+                tags_text,
+                tokenize='trigram'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_notes USING fts5(
+                block_id UNINDEXED,
+                item_id UNINDEXED,
+                page_index UNINDEXED,
+                content,
+                tokenize='trigram'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_pdf_text USING fts5(
+                item_id UNINDEXED,
+                page_index UNINDEXED,
+                text_content,
+                tokenize='trigram'
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    /// Rebuild relational + FTS5 catalog projection from CRDT state inside one fast transaction.
+    pub fn rebuild_catalog(
+        &mut self,
+        collections: &[Collection],
+        items: &[Item],
+        tags: &[Tag],
+        smart_filters: &[SmartFilter],
+        doc_links: &[DocLink],
+    ) -> Result<()> {
+        let tag_names: HashMap<&str, &str> = tags
+            .iter()
+            .map(|t| (t.id.as_str(), t.name.as_str()))
+            .collect();
+
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            DELETE FROM collections;
+            DELETE FROM items;
+            DELETE FROM collection_items;
+            DELETE FROM tags;
+            DELETE FROM item_tags;
+            DELETE FROM smart_filters;
+            DELETE FROM doc_links;
+            DELETE FROM fts_library;
+            "#,
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO collections (id, parent_id, name, icon, color, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for c in collections {
+                stmt.execute(params![
+                    c.id,
+                    c.parent_id,
+                    c.name,
+                    c.icon,
+                    c.color,
+                    c.sort_order,
+                    c.created_at,
+                    c.updated_at
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare("INSERT INTO tags (id, name, color) VALUES (?1, ?2, ?3)")?;
+            for t in tags {
+                stmt.execute(params![t.id, t.name, t.color])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO smart_filters (id, name, icon, query_json, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in smart_filters {
+                stmt.execute(params![
+                    f.id,
+                    f.name,
+                    f.icon,
+                    serde_json::to_string(&f.query)?,
+                    f.sort_order
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO doc_links (id, src_item_id, src_block_id, dst_item_id, dst_page, label, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for l in doc_links {
+                stmt.execute(params![
+                    l.id,
+                    l.src_item_id,
+                    l.src_block_id,
+                    l.dst_item_id,
+                    l.dst_page.map(|p| p as i64),
+                    l.label,
+                    l.created_at
+                ])?;
+            }
+        }
+
+        {
+            let mut item_stmt = tx.prepare(
+                "INSERT INTO items (
+                    id, pdf_sha256, page_count, citekey, item_type, title,
+                    authors_json, authors_text, year, venue, doi, arxiv_id,
+                    abstract_text, url, reading_status, starred, rating,
+                    extra_bibtex, created_at, updated_at, deleted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            )?;
+            let mut col_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO collection_items (collection_id, item_id) VALUES (?1, ?2)",
+            )?;
+            let mut tag_stmt =
+                tx.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)")?;
+            let mut fts_stmt = tx.prepare(
+                "INSERT INTO fts_library (item_id, title, authors, venue, citekey, abstract_text, tags_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+
+            for item in items {
+                let authors_json = serde_json::to_string(&item.authors)?;
+                let authors_text = item
+                    .authors
+                    .iter()
+                    .map(|a| a.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                item_stmt.execute(params![
+                    item.id,
+                    item.pdf_sha256,
+                    item.page_count as i64,
+                    item.citekey,
+                    item.item_type.as_str(),
+                    item.title,
+                    authors_json,
+                    authors_text,
+                    item.year,
+                    item.venue,
+                    item.doi,
+                    item.arxiv_id,
+                    item.abstract_text,
+                    item.url,
+                    item.reading_status.as_str(),
+                    if item.starred { 1 } else { 0 },
+                    item.rating as i64,
+                    item.extra_bibtex,
+                    item.created_at,
+                    item.updated_at,
+                    if item.deleted { 1 } else { 0 }
+                ])?;
+
+                if !item.deleted {
+                    for cid in &item.collection_ids {
+                        col_stmt.execute(params![cid, item.id])?;
+                    }
+                    let mut t_names = Vec::new();
+                    for tid in &item.tag_ids {
+                        tag_stmt.execute(params![item.id, tid])?;
+                        if let Some(name) = tag_names.get(tid.as_str()) {
+                            t_names.push(*name);
+                        }
+                    }
+                    fts_stmt.execute(params![
+                        item.id,
+                        item.title,
+                        authors_text,
+                        item.venue,
+                        item.citekey,
+                        item.abstract_text,
+                        t_names.join(" ")
+                    ])?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reindex_item_notes(&mut self, item_id: &str, notes: &[NoteBlock]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM notes_index WHERE item_id = ?1", params![item_id])?;
+        tx.execute("DELETE FROM fts_notes WHERE item_id = ?1", params![item_id])?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO notes_index (block_id, item_id, page_index, format, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut fts = tx.prepare(
+                "INSERT INTO fts_notes (block_id, item_id, page_index, content)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for n in notes {
+                let fmt = match n.format {
+                    paste_model::NoteFormat::Typst => "typst",
+                    paste_model::NoteFormat::Markdown => "markdown",
+                };
+                stmt.execute(params![
+                    n.id,
+                    item_id,
+                    n.anchor.page_index as i64,
+                    fmt,
+                    n.content,
+                    n.updated_at
+                ])?;
+                fts.execute(params![
+                    n.id,
+                    item_id,
+                    n.anchor.page_index as i64,
+                    n.content
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn index_pdf_page_text(
+        &mut self,
+        item_id: &str,
+        page_index: u32,
+        text: &str,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pdf_text_pages (item_id, page_index, text_content) VALUES (?1, ?2, ?3)",
+            params![item_id, page_index as i64, text],
+        )?;
+        tx.execute(
+            "DELETE FROM fts_pdf_text WHERE item_id = ?1 AND page_index = ?2",
+            params![item_id, page_index as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO fts_pdf_text (item_id, page_index, text_content) VALUES (?1, ?2, ?3)",
+            params![item_id, page_index as i64, text],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn build_collection_tree(&self) -> Result<Vec<CollectionTreeNode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, icon, color, sort_order, created_at, updated_at
+             FROM collections ORDER BY sort_order ASC, name ASC",
+        )?;
+        let cols: Vec<Collection> = stmt
+            .query_map([], |row| {
+                Ok(Collection {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    name: row.get(2)?,
+                    icon: row.get(3)?,
+                    color: row.get(4)?,
+                    sort_order: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        {
+            let mut cstmt = self.conn.prepare(
+                "SELECT ci.collection_id, COUNT(DISTINCT ci.item_id)
+                 FROM collection_items ci
+                 JOIN items i ON i.id = ci.item_id
+                 WHERE i.deleted = 0
+                 GROUP BY ci.collection_id",
+            )?;
+            let rows = cstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+            for row in rows {
+                let (cid, cnt) = row?;
+                counts.insert(cid, cnt);
+            }
+        }
+
+        let mut children_map: HashMap<Option<String>, Vec<Collection>> = HashMap::new();
+        for c in cols {
+            children_map.entry(c.parent_id.clone()).or_default().push(c);
+        }
+
+        fn build_nodes(
+            parent: Option<String>,
+            children_map: &HashMap<Option<String>, Vec<Collection>>,
+            counts: &HashMap<String, u32>,
+        ) -> Vec<CollectionTreeNode> {
+            let Some(list) = children_map.get(&parent) else {
+                return Vec::new();
+            };
+            list.iter()
+                .map(|c| {
+                    let children = build_nodes(Some(c.id.clone()), children_map, counts);
+                    let direct = *counts.get(&c.id).unwrap_or(&0);
+                    CollectionTreeNode {
+                        collection: c.clone(),
+                        item_count: direct,
+                        children,
+                    }
+                })
+                .collect()
+        }
+
+        Ok(build_nodes(None, &children_map, &counts))
+    }
+
+    /// Query literature items with Zotero-style hierarchical collection recursion,
+    /// multi-tag intersection, reading status, starred, year range, and full-text search.
+    pub fn query_item_ids(&self, filter: &FilterQuery) -> Result<Vec<String>> {
+        let mut allowed_ids: Option<HashSet<String>> = None;
+
+        // 1. Collection filter (optional recursive subcollections via recursive CTE)
+        if let Some(ref col_id) = filter.collection_id {
+            let mut set = HashSet::new();
+            if filter.include_subcollections {
+                let mut stmt = self.conn.prepare(
+                    r#"
+                    WITH RECURSIVE subcols(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT c.id FROM collections c JOIN subcols s ON c.parent_id = s.id
+                    )
+                    SELECT DISTINCT ci.item_id
+                    FROM collection_items ci
+                    JOIN subcols s ON s.id = ci.collection_id
+                    JOIN items i ON i.id = ci.item_id
+                    WHERE i.deleted = 0
+                    "#,
+                )?;
+                for row in stmt.query_map(params![col_id], |r| r.get::<_, String>(0))? {
+                    set.insert(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT DISTINCT ci.item_id FROM collection_items ci
+                     JOIN items i ON i.id = ci.item_id
+                     WHERE ci.collection_id = ?1 AND i.deleted = 0",
+                )?;
+                for row in stmt.query_map(params![col_id], |r| r.get::<_, String>(0))? {
+                    set.insert(row?);
+                }
+            }
+            intersect_set(&mut allowed_ids, set);
+        }
+
+        // 2. Unfiled items only
+        if filter.unfiled_only == Some(true) {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id FROM items i
+                 LEFT JOIN collection_items ci ON ci.item_id = i.id
+                 WHERE i.deleted = 0 AND ci.collection_id IS NULL",
+            )?;
+            let mut set = HashSet::new();
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                set.insert(row?);
+            }
+            intersect_set(&mut allowed_ids, set);
+        }
+
+        // 3. Tag intersection (item must have all selected tags)
+        for tag_id in &filter.tag_ids {
+            let mut stmt = self.conn.prepare(
+                "SELECT it.item_id FROM item_tags it
+                 JOIN items i ON i.id = it.item_id
+                 WHERE it.tag_id = ?1 AND i.deleted = 0",
+            )?;
+            let mut set = HashSet::new();
+            for row in stmt.query_map(params![tag_id], |r| r.get::<_, String>(0))? {
+                set.insert(row?);
+            }
+            intersect_set(&mut allowed_ids, set);
+        }
+
+        // 4. Full-text search across metadata, Markdown/Typst notes, and PDF text
+        if let Some(ref raw_q) = filter.text {
+            let q = raw_q.trim();
+            if !q.is_empty() {
+                let hits = self.search(q, 500)?;
+                let set: HashSet<String> = hits.into_iter().map(|h| h.item_id).collect();
+                intersect_set(&mut allowed_ids, set);
+            }
+        }
+
+        // 5. Fetch base items matching scalar criteria
+        let mut stmt = self.conn.prepare(
+            "SELECT id, reading_status, starred, year FROM items WHERE deleted = 0 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, Option<i32>>(3)?,
+            ))
+        })?;
+
+        let status_set: HashSet<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
+        let mut result = Vec::new();
+        for row in rows {
+            let (id, status, starred, year) = row?;
+            if let Some(ref allowed) = allowed_ids {
+                if !allowed.contains(&id) {
+                    continue;
+                }
+            }
+            if !status_set.is_empty() && !status_set.contains(status.as_str()) {
+                continue;
+            }
+            if filter.starred_only == Some(true) && !starred {
+                continue;
+            }
+            if let Some(yf) = filter.year_from {
+                if year.map(|y| y < yf).unwrap_or(true) {
+                    continue;
+                }
+            }
+            if let Some(yt) = filter.year_to {
+                if year.map(|y| y > yt).unwrap_or(true) {
+                    continue;
+                }
+            }
+            result.push(id);
+        }
+        Ok(result)
+    }
+
+    /// Unified full-text search across library metadata, Markdown/Typst notes, and PDF text.
+    /// Automatically handles both >=3-char FTS5 trigram queries and 1–2-char CJK/Latin queries.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hits = Vec::new();
+        let char_len = q.chars().count();
+
+        if char_len >= 3 {
+            let fts_q = format!("\"{}\"", q.replace('"', "\"\""));
+
+            // Metadata hits
+            let mut stmt = self.conn.prepare(
+                "SELECT item_id, snippet(fts_library, 1, '[', ']', '...', 12), bm25(fts_library)
+                 FROM fts_library WHERE fts_library MATCH ?1 ORDER BY bm25(fts_library) LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![&fts_q, limit as i64], |r| {
+                Ok(SearchHit {
+                    item_id: r.get(0)?,
+                    source: "library".into(),
+                    block_id: None,
+                    page_index: None,
+                    snippet: r.get(1)?,
+                    score: -r.get::<_, f64>(2)?,
+                })
+            })? {
+                hits.push(row?);
+            }
+
+            // Note block hits (Markdown & Typst source!)
+            let mut nstmt = self.conn.prepare(
+                "SELECT item_id, block_id, page_index, snippet(fts_notes, 3, '[', ']', '...', 12), bm25(fts_notes)
+                 FROM fts_notes WHERE fts_notes MATCH ?1 ORDER BY bm25(fts_notes) LIMIT ?2",
+            )?;
+            for row in nstmt.query_map(params![&fts_q, limit as i64], |r| {
+                Ok(SearchHit {
+                    item_id: r.get(0)?,
+                    source: "note".into(),
+                    block_id: Some(r.get(1)?),
+                    page_index: Some(r.get::<_, i64>(2)? as u32),
+                    snippet: r.get(3)?,
+                    score: -r.get::<_, f64>(4)?,
+                })
+            })? {
+                hits.push(row?);
+            }
+
+            // PDF page text hits
+            let mut pstmt = self.conn.prepare(
+                "SELECT item_id, page_index, snippet(fts_pdf_text, 2, '[', ']', '...', 12), bm25(fts_pdf_text)
+                 FROM fts_pdf_text WHERE fts_pdf_text MATCH ?1 ORDER BY bm25(fts_pdf_text) LIMIT ?2",
+            )?;
+            for row in pstmt.query_map(params![&fts_q, limit as i64], |r| {
+                Ok(SearchHit {
+                    item_id: r.get(0)?,
+                    source: "pdf".into(),
+                    block_id: None,
+                    page_index: Some(r.get::<_, i64>(1)? as u32),
+                    snippet: r.get(2)?,
+                    score: -r.get::<_, f64>(3)?,
+                })
+            })? {
+                hits.push(row?);
+            }
+        } else {
+            // Short 1–2 char fallback (e.g. "RL", "公式", "扩散")
+            let pat = format!("%{q}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT id, title FROM items
+                 WHERE deleted = 0 AND (title LIKE ?1 OR authors_text LIKE ?1 OR venue LIKE ?1 OR abstract_text LIKE ?1 OR citekey LIKE ?1)
+                 LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![&pat, limit as i64], |r| {
+                Ok(SearchHit {
+                    item_id: r.get(0)?,
+                    source: "library".into(),
+                    block_id: None,
+                    page_index: None,
+                    snippet: r.get(1)?,
+                    score: 1.0,
+                })
+            })? {
+                hits.push(row?);
+            }
+
+            let mut nstmt = self.conn.prepare(
+                "SELECT item_id, block_id, page_index, substr(content, 1, 120) FROM notes_index
+                 WHERE content LIKE ?1 LIMIT ?2",
+            )?;
+            for row in nstmt.query_map(params![&pat, limit as i64], |r| {
+                Ok(SearchHit {
+                    item_id: r.get(0)?,
+                    source: "note".into(),
+                    block_id: Some(r.get(1)?),
+                    page_index: Some(r.get::<_, i64>(2)? as u32),
+                    snippet: r.get(3)?,
+                    score: 0.9,
+                })
+            })? {
+                hits.push(row?);
+            }
+        }
+
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+}
+
+fn intersect_set(target: &mut Option<HashSet<String>>, next: HashSet<String>) {
+    match target {
+        Some(existing) => {
+            existing.retain(|id| next.contains(id));
+        }
+        None => {
+            *target = Some(next);
+        }
+    }
+}

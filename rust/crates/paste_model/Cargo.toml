@@ -1,0 +1,11 @@
+[package]
+name = "paste_model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+rstar.workspace = true
+thiserror.workspace = true

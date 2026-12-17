@@ -1,0 +1,2173 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:material_ui/material_ui.dart';
+import 'package:pdfrx/pdfrx.dart';
+
+import '../../../../data/repositories/canvas_repository.dart';
+import '../../../../data/services/clipboard_image_service.dart';
+import '../../../../domain/models/canvas_models.dart';
+import '../../../../domain/models/library_models.dart';
+
+enum CanvasTool {
+  panSelect,
+  textSelect,
+  pen,
+  highlighter,
+  eraser,
+  lasso,
+  placeNote,
+}
+
+enum EraserMode { partial, wholeStroke }
+
+enum LassoHitPart { moveBody, deleteButton }
+
+enum SheetEdge { left, right, top, bottom }
+
+enum NoteHitPart { body, editButton, deleteButton, resizeRight }
+
+enum ImageHitPart { body, deleteButton, resizeBottomRight }
+
+class HighResPdfTile {
+  const HighResPdfTile({
+    required this.pageIndex,
+    required this.pageSubRect,
+    required this.image,
+    required this.zoom,
+  });
+
+  final int pageIndex;
+  final RectPt pageSubRect;
+  final ui.Image image;
+  final double zoom;
+}
+
+class TextSelectionDraft {
+  const TextSelectionDraft({
+    required this.pageIndex,
+    required this.rects,
+    required this.text,
+  });
+
+  final int pageIndex;
+  final List<RectPt> rects;
+  final String text;
+
+  RectPt get boundingRect {
+    if (rects.isEmpty) return const RectPt(x: 0, y: 0, w: 0, h: 0);
+    var minX = double.infinity;
+    var minY = double.infinity;
+    var maxX = double.negativeInfinity;
+    var maxY = double.negativeInfinity;
+    for (final r in rects) {
+      minX = math.min(minX, r.x);
+      minY = math.min(minY, r.y);
+      maxX = math.max(maxX, r.maxX);
+      maxY = math.max(maxY, r.maxY);
+    }
+    return RectPt.fromMinMax(minX, minY, maxX, maxY);
+  }
+}
+
+class CanvasViewModel extends ChangeNotifier {
+  CanvasViewModel({
+    required this.item,
+    required this.pdfPath,
+    required CanvasRepository repository,
+    required ClipboardImageService clipboardService,
+    this.initialPage,
+  }) : _repo = repository,
+       _clipboard = clipboardService;
+
+  static const double noteHeaderHeightPt = 0.0;
+  static const double noteBodyPadPt = 0.0;
+
+  final LiteratureItem item;
+  final String? pdfPath;
+  final int? initialPage;
+  final CanvasRepository _repo;
+  final ClipboardImageService _clipboard;
+
+  CanvasStateModel _canvas = const CanvasStateModel(itemId: '');
+  CanvasStateModel get canvas => _canvas;
+
+  PdfDocument? _pdfDoc;
+  PdfDocument? get pdfDoc => _pdfDoc;
+
+  List<PdfPageMetrics> _pageMetrics = const [];
+  DocumentLayout _layout = const DocumentLayout(
+    pages: [],
+    worldWidthPt: 1200,
+    worldHeightPt: 1000,
+  );
+  DocumentLayout get layout => _layout;
+
+  // Camera state: screen = world * zoom + pan
+  ui.Offset _pan = const ui.Offset(40, 24);
+  ui.Offset get pan => _pan;
+
+  double _zoom = 0.85;
+  double get zoom => _zoom;
+
+  double _dpr = 1.75;
+  double get _effectiveDpr => math.max(_dpr, 1.75);
+  Size _lastViewportSize = const Size(1280, 800);
+  int? _pendingJumpPage;
+
+  // Active tool & ink configuration
+  CanvasTool _tool = CanvasTool.panSelect;
+  CanvasTool get tool => _tool;
+
+  int _penColorArgb = 0xFFDC2626;
+  int get penColorArgb => _penColorArgb;
+
+  double _penWidthPt = 2.0;
+  double get penWidthPt => _penWidthPt;
+
+  bool _stylusOnlyInk = false;
+  bool get stylusOnlyInk => _stylusOnlyInk;
+
+  // Dual-mode eraser configuration & live gesture state
+  EraserMode _eraserMode = EraserMode.partial;
+  EraserMode get eraserMode => _eraserMode;
+
+  double _eraserRadiusPt = 10.0;
+  double get eraserRadiusPt => _eraserRadiusPt;
+
+  ui.Offset? _eraserCursorWorld;
+  ui.Offset? get eraserCursorWorld => _eraserCursorWorld;
+  ui.Offset? _lastEraseWorld;
+  final Set<String> _eraseOriginalStrokeIds = {};
+  final Set<String> _pendingEraseDeletedIds = {};
+  final Set<String> _pendingEraseUpsertedIds = {};
+  int _splitPieceCounter = 0;
+
+  // Ink lasso selection & drag state
+  final List<ui.Offset> _activeLassoWorld = [];
+  List<ui.Offset> get activeLassoWorld => _activeLassoWorld;
+  final Set<String> _selectedStrokeIds = {};
+  Set<String> get selectedStrokeIds => _selectedStrokeIds;
+  bool get hasLassoSelection => _selectedStrokeIds.isNotEmpty;
+
+  // Preferred note format for unified single note tool (switchable inside editor)
+  NoteFormat _preferredNoteFormat = NoteFormat.markdown;
+  NoteFormat get preferredNoteFormat => _preferredNoteFormat;
+
+  String? _hoveredNoteId;
+  String? get hoveredNoteId => _hoveredNoteId;
+
+  // Active in-progress stroke (page-local coordinates)
+  int? _activeStrokePage;
+  int? get activeStrokePage => _activeStrokePage;
+
+  final List<StrokePoint> _activeStrokePoints = [];
+  List<StrokePoint> get activeStrokePoints => _activeStrokePoints;
+  int _lastPointTimeMs = 0;
+
+  // Permanent base PDF page textures (high-DPI capped up to 3600px)
+  final Map<int, ui.Image> _pdfBaseImages = {};
+  final Map<int, double> _pdfBaseScales = {};
+  final Set<int> _pdfBaseInFlight = {};
+  ui.Image? pdfImageForPage(int pageIndex) => _pdfBaseImages[pageIndex];
+
+  // Crisp viewport-clipped sub-region PDF tile when zoom exceeds base page DPI
+  HighResPdfTile? _highResTile;
+  HighResPdfTile? get highResTile => _highResTile;
+  int _highResTileSeq = 0;
+
+  // Loaded PDF page raw text for selection + search indexing
+  final Map<int, PdfPageRawText> _pdfPageTexts = {};
+  final Set<int> _pdfTextsInFlight = {};
+
+  // Active PDF text selection state
+  int? _selPage;
+  int? _selAnchorChar;
+  TextSelectionDraft? _selectionDraft;
+  TextSelectionDraft? get selectionDraft => _selectionDraft;
+
+  // Rendered offline Typst/Markdown bitmaps keyed by noteId (generation-guarded)
+  final Map<String, TypstRenderResult> _noteRenders = {};
+  final Map<String, ui.Image> _lastValidNoteImages = {};
+  final Map<String, int> _noteRenderSeq = {};
+  TypstRenderResult? renderResultForNote(String noteId) => _noteRenders[noteId];
+  ui.Image? displayImageForNote(String noteId) =>
+      _noteRenders[noteId]?.image ?? _lastValidNoteImages[noteId];
+
+  // Decoded spatial image textures (keyed by sha256.ext)
+  final Map<String, ui.Image> _decodedImages = {};
+  final Set<String> _decodingImages = {};
+  final Map<String, String> _imagePaths = {};
+
+  ui.Image? decodedImageFor(ImageBlockModel img) =>
+      _decodedImages['${img.imgSha256}.${img.ext}'];
+
+  // Selected & Editing note / image state
+  String? _selectedNoteId;
+  String? get selectedNoteId => _selectedNoteId;
+
+  String? _editingNoteId;
+  String? get editingNoteId => _editingNoteId;
+
+  NoteBlockModel? get editingNote {
+    if (_editingNoteId == null) return null;
+    for (final n in _canvas.notes) {
+      if (n.id == _editingNoteId) return n;
+    }
+    return null;
+  }
+
+  String? _selectedImageId;
+  String? get selectedImageId => _selectedImageId;
+
+  bool _isLoading = true;
+  bool get isLoading => _isLoading;
+
+  String? _toastMessage;
+  String? get toastMessage => _toastMessage;
+
+  Timer? _noteDebounce;
+  Timer? _lodDebounce;
+  bool _disposed = false;
+
+  Future<void> initialize(Size viewportSize, double devicePixelRatio) async {
+    _dpr = devicePixelRatio.clamp(1.0, 3.0);
+    _lastViewportSize = viewportSize;
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      _canvas = await _repo.loadCanvas(item.id);
+      if (pdfPath != null && File(pdfPath!).existsSync()) {
+        _pdfDoc = await PdfDocument.openFile(pdfPath!);
+        _pageMetrics = [
+          for (var i = 0; i < _pdfDoc!.pages.length; i++)
+            PdfPageMetrics(
+              pageIndex: i,
+              widthPt: _pdfDoc!.pages[i].width,
+              heightPt: _pdfDoc!.pages[i].height,
+            ),
+        ];
+      } else {
+        final pages = math.max(1, item.pageCount);
+        _pageMetrics = [
+          for (var i = 0; i < pages; i++)
+            PdfPageMetrics(pageIndex: i, widthPt: 595.0, heightPt: 842.0),
+        ];
+      }
+
+      _recomputeLayout();
+      final targetPage = _pendingJumpPage ?? initialPage;
+      _pendingJumpPage = null;
+      if (targetPage != null && targetPage < _layout.pages.length) {
+        fitReadingView(viewportSize);
+        jumpToPage(targetPage, viewportSize);
+      } else {
+        fitReadingView(viewportSize);
+      }
+      _isLoading = false;
+      notifyListeners();
+
+      ensureVisiblePagesRendered(viewportSize);
+      for (final img in _canvas.images) {
+        unawaited(_ensureImageDecoded(img));
+      }
+      await renderAllNotes();
+    } catch (e) {
+      _isLoading = false;
+      _flash('画布加载失败：$e');
+    }
+  }
+
+  void _recomputeLayout() {
+    _layout = DocumentLayout.compute(_pageMetrics, _canvas.sheetConfig);
+  }
+
+  void requestJumpToPage(int pageIndex) {
+    if (_layout.pages.isEmpty) {
+      _pendingJumpPage = pageIndex;
+      return;
+    }
+    jumpToPage(pageIndex, _lastViewportSize);
+  }
+
+  // ---- Coordinate Conversions & Camera ----
+
+  ui.Offset worldToScreen(double wx, double wy) =>
+      ui.Offset(wx * _zoom + _pan.dx, wy * _zoom + _pan.dy);
+
+  ui.Offset screenToWorld(ui.Offset screen) =>
+      ui.Offset((screen.dx - _pan.dx) / _zoom, (screen.dy - _pan.dy) / _zoom);
+
+  void panBy(ui.Offset screenDelta, Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    _pan += screenDelta;
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize);
+  }
+
+  void zoomAt(ui.Offset focalScreen, double scaleFactor, Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    final oldZoom = _zoom;
+    final newZoom = (_zoom * scaleFactor).clamp(0.15, 6.0);
+    if ((newZoom - oldZoom).abs() < 1e-5) return;
+
+    final focalWorld = screenToWorld(focalScreen);
+    _zoom = newZoom;
+    _pan = ui.Offset(
+      focalScreen.dx - focalWorld.dx * _zoom,
+      focalScreen.dy - focalWorld.dy * _zoom,
+    );
+    // Drop stale high-res tile if zoom dropped back below threshold
+    if (_zoom <= 1.10 && _highResTile != null) {
+      _highResTile!.image.dispose();
+      _highResTile = null;
+    }
+    notifyListeners();
+
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+  }
+
+  void _scheduleHighResLod(Size viewportSize, {bool rerenderNotes = false}) {
+    _lodDebounce?.cancel();
+    _lodDebounce = Timer(const Duration(milliseconds: 130), () {
+      if (_disposed) return;
+      if (_zoom > 1.15) {
+        _renderHighResViewportTile(viewportSize);
+      }
+      if (rerenderNotes) {
+        renderAllNotes();
+      }
+    });
+  }
+
+  /// Comfortable initial reading view: keeps PDF body razor-sharp at 105%–175%
+  /// scale (~54% viewport width) while preserving left margin clearance and
+  /// spacious right-hand derivation area.
+  void fitReadingView(Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
+    final page = _layout.pages.first;
+    final pdf = page.pdfWorldRect;
+    _zoom = ((viewportSize.width * 0.54) / math.max(100.0, pdf.w)).clamp(
+      1.05,
+      1.75,
+    );
+    final leftClearance = math.min(80.0, viewportSize.width * 0.08);
+    final x = leftClearance - pdf.x * _zoom;
+    _pan = ui.Offset(x, 20.0 - page.sheetWorldRect.y * _zoom);
+    _clearHighResTile();
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize);
+  }
+
+  void fitCanvas(Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
+    final sheetW = math.max(100.0, _layout.worldWidthPt);
+    _zoom = ((viewportSize.width - 56) / sheetW).clamp(0.25, 1.8);
+    final centeredX = (viewportSize.width - sheetW * _zoom) * 0.5;
+    _pan = ui.Offset(centeredX, 20);
+    _clearHighResTile();
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+  }
+
+  void fitPdfBody(Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
+    final curIdx = currentVisiblePage(viewportSize);
+    final page = _layout.pages[curIdx.clamp(0, _layout.pages.length - 1)];
+    final pdf = page.pdfWorldRect;
+    _zoom = ((viewportSize.width - 96) / math.max(100.0, pdf.w)).clamp(
+      0.5,
+      2.8,
+    );
+    final x = (viewportSize.width - pdf.w * _zoom) * 0.5 - pdf.x * _zoom;
+    _pan = ui.Offset(x, 20 - pdf.y * _zoom);
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+  }
+
+  void jumpToPage(int pageIndex, Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    if (pageIndex < 0 || pageIndex >= _layout.pages.length) return;
+    final p = _layout.pages[pageIndex];
+    final sheetW = _layout.worldWidthPt;
+    final nextX = sheetW * _zoom <= viewportSize.width
+        ? (viewportSize.width - sheetW * _zoom) * 0.5
+        : _pan.dx;
+    _pan = ui.Offset(nextX, 24 - p.sheetWorldRect.y * _zoom);
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize);
+  }
+
+  int currentVisiblePage(Size viewportSize) {
+    if (_layout.pages.isEmpty) return 0;
+    final centerWorld = screenToWorld(
+      ui.Offset(viewportSize.width * 0.5, viewportSize.height * 0.35),
+    );
+    final mapped = _layout.worldToPageLocal(centerWorld.dx, centerWorld.dy);
+    return mapped?.pageIndex ?? 0;
+  }
+
+  void _clearHighResTile() {
+    if (_highResTile != null) {
+      _highResTile!.image.dispose();
+      _highResTile = null;
+    }
+  }
+
+  // ---- PDFium Base + High-Zoom Sub-Region Tile Rendering ----
+
+  void ensureVisiblePagesRendered(Size viewportSize) {
+    if (_pdfDoc == null || _layout.pages.isEmpty) return;
+    final topLeft = screenToWorld(ui.Offset.zero);
+    final botRight = screenToWorld(
+      ui.Offset(viewportSize.width, viewportSize.height),
+    );
+    final viewRect = RectPt.fromMinMax(
+      topLeft.dx - 200,
+      topLeft.dy - 400,
+      botRight.dx + 200,
+      botRight.dy + 400,
+    );
+
+    for (final p in _layout.pages) {
+      final intersects =
+          p.sheetWorldRect.y <= viewRect.maxY &&
+          p.sheetWorldRect.maxY >= viewRect.y;
+      if (!intersects) continue;
+
+      if (!_pdfBaseImages.containsKey(p.pageIndex) &&
+          !_pdfBaseInFlight.contains(p.pageIndex)) {
+        _renderPdfBasePage(p.pageIndex);
+      }
+      if (!_pdfPageTexts.containsKey(p.pageIndex) &&
+          !_pdfTextsInFlight.contains(p.pageIndex)) {
+        _loadPdfPageText(p.pageIndex);
+      }
+    }
+  }
+
+  /// Renders a high-DPI base page texture (up to 3600px longest edge, ~288 DPI)
+  /// so pages stay razor-sharp at normal reading zoom and never vanish at any zoom.
+  Future<void> _renderPdfBasePage(int pageIndex) async {
+    final doc = _pdfDoc;
+    if (doc == null || pageIndex >= doc.pages.length) return;
+    _pdfBaseInFlight.add(pageIndex);
+    try {
+      final page = doc.pages[pageIndex];
+      final desiredScale = (2.6 * _effectiveDpr).clamp(2.8, 4.0);
+      final maxSide = math.max(page.width, page.height);
+      final safeScale = math.min(desiredScale, 3600.0 / math.max(1.0, maxSide));
+      final w = (page.width * safeScale).round().clamp(200, 3600);
+      final h = (page.height * safeScale).round().clamp(200, 3600);
+      final pdfImg = await page.render(
+        fullWidth: w.toDouble(),
+        fullHeight: h.toDouble(),
+        width: w,
+        height: h,
+      );
+      if (pdfImg == null || _disposed) {
+        pdfImg?.dispose();
+        return;
+      }
+      final decoded = await _decodeBgraPdfImage(pdfImg);
+      if (_disposed) {
+        decoded.dispose();
+        return;
+      }
+      final old = _pdfBaseImages[pageIndex];
+      _pdfBaseImages[pageIndex] = decoded;
+      _pdfBaseScales[pageIndex] = w / math.max(1.0, page.width);
+      old?.dispose();
+      notifyListeners();
+    } finally {
+      _pdfBaseInFlight.remove(pageIndex);
+    }
+  }
+
+  /// When zoomed in (`zoom > 1.15`), renders ONLY the visible viewport slice
+  /// of the focused PDF page whenever needed screen DPI exceeds the base texture
+  /// (capped safely at 3200x2400px).
+  Future<void> _renderHighResViewportTile(Size viewportSize) async {
+    final doc = _pdfDoc;
+    if (doc == null || _layout.pages.isEmpty || _zoom <= 1.15) return;
+
+    final seq = ++_highResTileSeq;
+    final topLeft = screenToWorld(ui.Offset.zero);
+    final botRight = screenToWorld(
+      ui.Offset(viewportSize.width, viewportSize.height),
+    );
+    final viewRect = ui.Rect.fromLTRB(
+      topLeft.dx,
+      topLeft.dy,
+      botRight.dx,
+      botRight.dy,
+    );
+
+    // Find the PDF page occupying the largest visible area in the viewport
+    PageLayout? bestPage;
+    var bestArea = 0.0;
+    for (final p in _layout.pages) {
+      final inter = p.pdfWorldRect.toUiRect().intersect(viewRect);
+      if (inter.isEmpty) continue;
+      final area = inter.width * inter.height;
+      if (area > bestArea) {
+        bestArea = area;
+        bestPage = p;
+      }
+    }
+    if (bestPage == null || bestPage.pageIndex >= doc.pages.length) return;
+
+    final pageIdx = bestPage.pageIndex;
+    final page = doc.pages[pageIdx];
+    final pdfRect = bestPage.pdfWorldRect;
+    final interWorld = pdfRect.toUiRect().intersect(viewRect);
+    if (interWorld.isEmpty) return;
+
+    // Local pt bounds inside [0..page.width] x [0..page.height]
+    final localL = (interWorld.left - pdfRect.x).clamp(0.0, page.width);
+    final localT = (interWorld.top - pdfRect.y).clamp(0.0, page.height);
+    final localR = (interWorld.right - pdfRect.x).clamp(0.0, page.width);
+    final localB = (interWorld.bottom - pdfRect.y).clamp(0.0, page.height);
+    final subW = localR - localL;
+    final subH = localB - localT;
+    if (subW < 2.0 || subH < 2.0) return;
+
+    // Cap rendered tile pixel dimensions to stay safely within GPU texture limits
+    var tileScale = (_zoom * _effectiveDpr * 1.15).clamp(2.4, 8.0);
+    if (subW * tileScale > 3200.0) tileScale = 3200.0 / subW;
+    if (subH * tileScale > 2400.0) tileScale = 2400.0 / subH;
+    final baseScale = _pdfBaseScales[pageIdx] ?? 0.0;
+    // Never overlay a softer tile over an already-sharper high-DPI base page
+    if (tileScale <= math.max(2.0, baseScale * 1.05)) {
+      if (_highResTile != null && _highResTile!.pageIndex == pageIdx) {
+        _clearHighResTile();
+        notifyListeners();
+      }
+      return;
+    }
+
+    final fullW = page.width * tileScale;
+    final fullH = page.height * tileScale;
+    final pxX = (localL * tileScale)
+        .floor()
+        .clamp(0, math.max(0, fullW.floor() - 1))
+        .toInt();
+    final pxY = (localT * tileScale)
+        .floor()
+        .clamp(0, math.max(0, fullH.floor() - 1))
+        .toInt();
+    final pxW = (subW * tileScale)
+        .ceil()
+        .clamp(1, math.max(1, fullW.ceil() - pxX))
+        .toInt();
+    final pxH = (subH * tileScale)
+        .ceil()
+        .clamp(1, math.max(1, fullH.ceil() - pxY))
+        .toInt();
+
+    try {
+      final pdfImg = await page.render(
+        x: pxX,
+        y: pxY,
+        width: pxW,
+        height: pxH,
+        fullWidth: fullW,
+        fullHeight: fullH,
+      );
+      if (pdfImg == null || _disposed || seq != _highResTileSeq) {
+        pdfImg?.dispose();
+        return;
+      }
+      final decoded = await _decodeBgraPdfImage(pdfImg);
+      if (_disposed || seq != _highResTileSeq) {
+        decoded.dispose();
+        return;
+      }
+      final subRectPt = RectPt(
+        x: pxX / tileScale,
+        y: pxY / tileScale,
+        w: pxW / tileScale,
+        h: pxH / tileScale,
+      );
+      final old = _highResTile;
+      _highResTile = HighResPdfTile(
+        pageIndex: pageIdx,
+        pageSubRect: subRectPt,
+        image: decoded,
+        zoom: _zoom,
+      );
+      old?.image.dispose();
+      notifyListeners();
+    } catch (_) {
+      // Base page texture stays visible on any transient failure
+    }
+  }
+
+  static Future<ui.Image> _decodeBgraPdfImage(PdfImage pdfImg) {
+    final completer = Completer<ui.Image>();
+    final copy = Uint8List.fromList(pdfImg.pixels);
+    final w = pdfImg.width;
+    final h = pdfImg.height;
+    pdfImg.dispose();
+    ui.decodeImageFromPixels(
+      copy,
+      w,
+      h,
+      ui.PixelFormat.bgra8888,
+      completer.complete,
+    );
+    return completer.future;
+  }
+
+  Future<void> _loadPdfPageText(int pageIndex) async {
+    final doc = _pdfDoc;
+    if (doc == null || pageIndex >= doc.pages.length) return;
+    _pdfTextsInFlight.add(pageIndex);
+    try {
+      final raw = await doc.pages[pageIndex].loadText();
+      if (raw != null && !_disposed) {
+        _pdfPageTexts[pageIndex] = raw;
+        if (raw.fullText.trim().isNotEmpty) {
+          unawaited(_repo.indexPdfPageText(item.id, pageIndex, raw.fullText));
+        }
+      }
+    } catch (_) {
+      // Ignore pages without text layer
+    } finally {
+      _pdfTextsInFlight.remove(pageIndex);
+    }
+  }
+
+  // ---- Tools & Custom Canvas Size Config ----
+
+  void setTool(CanvasTool t) {
+    _tool = t;
+    if (t != CanvasTool.textSelect) {
+      _selectionDraft = null;
+    }
+    if (t != CanvasTool.eraser) {
+      _eraserCursorWorld = null;
+    }
+    if (t != CanvasTool.lasso && t != CanvasTool.panSelect) {
+      _activeLassoWorld.clear();
+      _selectedStrokeIds.clear();
+    }
+    if (t != CanvasTool.panSelect) {
+      _hoveredNoteId = null;
+    }
+    notifyListeners();
+  }
+
+  void setHoveredNoteId(String? noteId) {
+    if (_hoveredNoteId == noteId) return;
+    _hoveredNoteId = noteId;
+    notifyListeners();
+  }
+
+  void setPenColor(int argb) {
+    _penColorArgb = argb;
+    if (_selectedStrokeIds.isNotEmpty) {
+      unawaited(recolorSelectedStrokes(argb));
+      return;
+    }
+    notifyListeners();
+  }
+
+  void setPenWidth(double w) {
+    _penWidthPt = w;
+    notifyListeners();
+  }
+
+  void setStylusOnlyInk(bool v) {
+    _stylusOnlyInk = v;
+    notifyListeners();
+  }
+
+  void setEraserMode(EraserMode mode) {
+    _eraserMode = mode;
+    notifyListeners();
+  }
+
+  void setEraserRadiusPt(double radiusPt) {
+    _eraserRadiusPt = radiusPt.clamp(4.0, 32.0);
+    notifyListeners();
+  }
+
+  void updateEraserCursor(ui.Offset? screenPos) {
+    final next = screenPos == null ? null : screenToWorld(screenPos);
+    if (_eraserCursorWorld == next) return;
+    _eraserCursorWorld = next;
+    notifyListeners();
+  }
+
+  Future<void> updateSheetConfig(SheetConfig cfg) async {
+    final oldOrigin = _layout.pages.isNotEmpty
+        ? _layout.pages.first.pdfWorldRect
+        : null;
+    _canvas = _canvas.copyWith(sheetConfig: cfg);
+    _recomputeLayout();
+    if (oldOrigin != null && _layout.pages.isNotEmpty) {
+      // Keep the PDF page visually stationary on screen while margins/canvas size change!
+      final newOrigin = _layout.pages.first.pdfWorldRect;
+      _pan += ui.Offset(
+        (oldOrigin.x - newOrigin.x) * _zoom,
+        (oldOrigin.y - newOrigin.y) * _zoom,
+      );
+    }
+    notifyListeners();
+    await _repo.setSheetConfig(item.id, cfg);
+  }
+
+  /// Smooth interactive on-canvas dragging of any sheet edge (left/right/top/bottom).
+  void resizeCanvasEdgeLocally(SheetEdge edge, ui.Offset worldDelta) {
+    final cfg = _canvas.sheetConfig;
+    if (cfg.sizeMode == CanvasSizeMode.infinite) return;
+
+    final oldOrigin = _layout.pages.isNotEmpty
+        ? _layout.pages.first.pdfWorldRect
+        : null;
+
+    SheetConfig next;
+    if (cfg.sizeMode == CanvasSizeMode.customSize) {
+      next = switch (edge) {
+        SheetEdge.right => cfg.copyWith(
+          presetName: 'custom',
+          customWidthPt: (cfg.customWidthPt + worldDelta.dx).clamp(320.0, 12000.0),
+        ),
+        SheetEdge.left => cfg.copyWith(
+          presetName: 'custom',
+          customWidthPt: (cfg.customWidthPt - worldDelta.dx).clamp(320.0, 12000.0),
+        ),
+        SheetEdge.bottom => cfg.copyWith(
+          presetName: 'custom',
+          customHeightPt: (cfg.customHeightPt + worldDelta.dy).clamp(320.0, 12000.0),
+        ),
+        SheetEdge.top => cfg.copyWith(
+          presetName: 'custom',
+          customHeightPt: (cfg.customHeightPt - worldDelta.dy).clamp(320.0, 12000.0),
+        ),
+      };
+    } else {
+      next = switch (edge) {
+        SheetEdge.left => cfg.copyWith(
+          leftMarginPt: (cfg.leftMarginPt - worldDelta.dx).clamp(16.0, 5000.0),
+        ),
+        SheetEdge.right => cfg.copyWith(
+          rightMarginPt: (cfg.rightMarginPt + worldDelta.dx).clamp(16.0, 5000.0),
+        ),
+        SheetEdge.top => cfg.copyWith(
+          topMarginPt: (cfg.topMarginPt - worldDelta.dy).clamp(16.0, 3000.0),
+        ),
+        SheetEdge.bottom => cfg.copyWith(
+          bottomMarginPt: (cfg.bottomMarginPt + worldDelta.dy).clamp(16.0, 3000.0),
+        ),
+      };
+    }
+
+    _canvas = _canvas.copyWith(sheetConfig: next);
+    _recomputeLayout();
+    if (oldOrigin != null && _layout.pages.isNotEmpty) {
+      final newOrigin = _layout.pages.first.pdfWorldRect;
+      _pan += ui.Offset(
+        (oldOrigin.x - newOrigin.x) * _zoom,
+        (oldOrigin.y - newOrigin.y) * _zoom,
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> commitSheetConfig() async {
+    await _repo.setSheetConfig(item.id, _canvas.sheetConfig);
+  }
+
+  Future<void> updatePreamble(String preamble) async {
+    _canvas = _canvas.copyWith(preamble: preamble);
+    notifyListeners();
+    await _repo.setPreamble(item.id, preamble);
+    await renderAllNotes();
+  }
+
+  // ---- Deterministic World-Space Geometry & Hit-Testing ----
+
+  double noteHeightPt(NoteBlockModel note) {
+    final render = _noteRenders[note.id];
+    final bmp = displayImageForNote(note.id);
+    final bodyH = (bmp != null && bmp.width > 0 && bmp.height > 0)
+        ? note.anchor.widthPt * (bmp.height / bmp.width)
+        : (render != null && render.heightPt > 0)
+        ? render.heightPt
+        : 76.0;
+    return noteHeaderHeightPt + bodyH + noteBodyPadPt * 2;
+  }
+
+  RectPt? noteWorldRect(NoteBlockModel note) {
+    final origin = _layout.pageLocalToWorld(
+      note.anchor.pageIndex,
+      note.anchor.xPt,
+      note.anchor.yPt,
+    );
+    if (origin == null) return null;
+    return RectPt(
+      x: origin.dx,
+      y: origin.dy,
+      w: note.anchor.widthPt,
+      h: noteHeightPt(note),
+    );
+  }
+
+  RectPt? imageWorldRect(ImageBlockModel img) {
+    final origin = _layout.pageLocalToWorld(img.pageIndex, img.xPt, img.yPt);
+    if (origin == null) return null;
+    return RectPt(
+      x: origin.dx,
+      y: origin.dy,
+      w: img.widthPt,
+      h: img.heightPt,
+    );
+  }
+
+  ({NoteBlockModel note, NoteHitPart part})? hitTestNotes(
+    double wx,
+    double wy,
+  ) {
+    final handleTol = (11.0 / _zoom).clamp(4.0, 26.0);
+    final badgeHitR = (11.0 / _zoom).clamp(5.0, 24.0);
+    final badgeHitR2 = badgeHitR * badgeHitR * 1.35;
+    final editOffset = (22.0 / _zoom).clamp(12.0, 42.0);
+
+    for (var i = _canvas.notes.length - 1; i >= 0; i--) {
+      final n = _canvas.notes[i];
+      final r = noteWorldRect(n);
+      if (r == null) continue;
+      final isSelected = _selectedNoteId == n.id || _editingNoteId == n.id;
+
+      if (isSelected) {
+        // Delete [x] badge centered at top-right corner (r.maxX, r.y)
+        final dxDel = wx - r.maxX;
+        final dyDel = wy - r.y;
+        if (dxDel * dxDel + dyDel * dyDel <= badgeHitR2) {
+          return (note: n, part: NoteHitPart.deleteButton);
+        }
+        // Edit [✎] badge centered to the left of [x] on top edge
+        final dxEdit = wx - (r.maxX - editOffset);
+        final dyEdit = wy - r.y;
+        if (dxEdit * dxEdit + dyEdit * dyEdit <= badgeHitR2) {
+          return (note: n, part: NoteHitPart.editButton);
+        }
+        // Right-edge width resize handle
+        final resizeRect = RectPt(
+          x: r.maxX - handleTol * 0.5,
+          y: r.y + badgeHitR * 0.8,
+          w: handleTol * 1.4,
+          h: math.max(12.0, r.h - badgeHitR * 0.8),
+        );
+        if (_rectContains(resizeRect, wx, wy)) {
+          return (note: n, part: NoteHitPart.resizeRight);
+        }
+      }
+
+      if (_rectContains(r, wx, wy)) {
+        return (note: n, part: NoteHitPart.body);
+      }
+    }
+    return null;
+  }
+
+  ({ImageBlockModel image, ImageHitPart part})? hitTestImages(
+    double wx,
+    double wy,
+  ) {
+    final handleR = (11.0 / _zoom).clamp(5.0, 28.0);
+
+    for (var i = _canvas.images.length - 1; i >= 0; i--) {
+      final img = _canvas.images[i];
+      final r = imageWorldRect(img);
+      if (r == null) continue;
+      final isSelected = _selectedImageId == img.id;
+
+      if (isSelected) {
+        // Top-right delete circle
+        final dxDel = wx - r.maxX;
+        final dyDel = wy - r.y;
+        if (dxDel * dxDel + dyDel * dyDel <= handleR * handleR * 1.35) {
+          return (image: img, part: ImageHitPart.deleteButton);
+        }
+        // Bottom-right resize handle
+        final dxRes = wx - r.maxX;
+        final dyRes = wy - r.maxY;
+        if (dxRes * dxRes + dyRes * dyRes <= handleR * handleR * 1.55) {
+          return (image: img, part: ImageHitPart.resizeBottomRight);
+        }
+      }
+
+      if (_rectContains(r, wx, wy)) {
+        return (image: img, part: ImageHitPart.body);
+      }
+    }
+    return null;
+  }
+
+  ({int pageIndex, SheetEdge edge})? hitTestSheetEdge(double wx, double wy) {
+    if (_canvas.sheetConfig.sizeMode == CanvasSizeMode.infinite) return null;
+    final tol = (9.0 / _zoom).clamp(4.0, 24.0);
+    for (final p in _layout.pages) {
+      final s = p.sheetWorldRect;
+      if (wy >= s.y - tol && wy <= s.maxY + tol) {
+        if ((wx - s.maxX).abs() <= tol) {
+          return (pageIndex: p.pageIndex, edge: SheetEdge.right);
+        }
+        if ((wx - s.x).abs() <= tol) {
+          return (pageIndex: p.pageIndex, edge: SheetEdge.left);
+        }
+      }
+      if (wx >= s.x - tol && wx <= s.maxX + tol) {
+        if ((wy - s.maxY).abs() <= tol) {
+          return (pageIndex: p.pageIndex, edge: SheetEdge.bottom);
+        }
+        if ((wy - s.y).abs() <= tol) {
+          return (pageIndex: p.pageIndex, edge: SheetEdge.top);
+        }
+      }
+    }
+    return null;
+  }
+
+  static bool _rectContains(RectPt r, double x, double y) =>
+      x >= r.x && x <= r.maxX && y >= r.y && y <= r.maxY;
+
+  // ---- Vector Ink Drawing & Erasing ----
+
+  void beginStroke(
+    ui.Offset screenPos, {
+    required double pressure,
+    double tiltX = 0,
+    double tiltY = 0,
+  }) {
+    final world = screenToWorld(screenPos);
+    final mapped = _layout.worldToPageLocal(world.dx, world.dy);
+    if (mapped == null) return;
+    _activeStrokePage = mapped.pageIndex;
+    _activeStrokePoints.clear();
+    _lastPointTimeMs = DateTime.now().millisecondsSinceEpoch;
+    _activeStrokePoints.add(
+      StrokePoint(
+        x: mapped.localX,
+        y: mapped.localY,
+        pressure: pressure.clamp(0.05, 1.0),
+        tiltX: tiltX,
+        tiltY: tiltY,
+        dtMs: 0,
+      ),
+    );
+    notifyListeners();
+  }
+
+  void appendStrokePoint(
+    ui.Offset screenPos, {
+    required double pressure,
+    double tiltX = 0,
+    double tiltY = 0,
+  }) {
+    final pageIdx = _activeStrokePage;
+    if (pageIdx == null || pageIdx >= _layout.pages.length) return;
+    final world = screenToWorld(screenPos);
+    final p = _layout.pages[pageIdx];
+    final lx = world.dx - p.pdfWorldRect.x;
+    final ly = world.dy - p.pdfWorldRect.y;
+
+    if (_activeStrokePoints.isNotEmpty) {
+      final prev = _activeStrokePoints.last;
+      final dx = lx - prev.x;
+      final dy = ly - prev.y;
+      if (dx * dx + dy * dy < 0.5) return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final dt = (now - _lastPointTimeMs).clamp(0, 60000);
+    _lastPointTimeMs = now;
+    _activeStrokePoints.add(
+      StrokePoint(
+        x: lx,
+        y: ly,
+        pressure: pressure.clamp(0.05, 1.0),
+        tiltX: tiltX,
+        tiltY: tiltY,
+        dtMs: dt,
+      ),
+    );
+    notifyListeners();
+  }
+
+  Future<void> endStroke() async {
+    final pageIdx = _activeStrokePage;
+    if (pageIdx == null || _activeStrokePoints.isEmpty) {
+      _activeStrokePage = null;
+      _activeStrokePoints.clear();
+      return;
+    }
+
+    final pts = List<StrokePoint>.from(_activeStrokePoints);
+    _activeStrokePage = null;
+    _activeStrokePoints.clear();
+
+    final strokeTool = _tool == CanvasTool.highlighter
+        ? StrokeTool.highlighter
+        : StrokeTool.pen;
+    final width = strokeTool == StrokeTool.highlighter
+        ? math.max(12.0, _penWidthPt * 5.0)
+        : _penWidthPt;
+    final opacity = strokeTool == StrokeTool.highlighter ? 0.34 : 1.0;
+
+    final stroke = StrokeModel(
+      id: 'st_${DateTime.now().microsecondsSinceEpoch}',
+      pageIndex: pageIdx,
+      tool: strokeTool,
+      colorArgb: _penColorArgb,
+      baseWidthPt: width,
+      opacity: opacity,
+      points: pts,
+      bbox: StrokeModel.computeBbox(pts, width + 2.0),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    _canvas = _canvas.copyWith(strokes: [..._canvas.strokes, stroke]);
+    notifyListeners();
+    await _repo.upsertStroke(item.id, stroke);
+  }
+
+  // ---- Dual-Mode Vector Eraser (Partial Swept-Segment vs Whole-Stroke) ----
+
+  void beginEraseGesture(ui.Offset screenPos) {
+    _eraseOriginalStrokeIds
+      ..clear()
+      ..addAll(_canvas.strokes.map((s) => s.id));
+    _pendingEraseDeletedIds.clear();
+    _pendingEraseUpsertedIds.clear();
+    final world = screenToWorld(screenPos);
+    _lastEraseWorld = world;
+    _eraserCursorWorld = world;
+    _applyEraseAtWorld(world);
+    notifyListeners();
+  }
+
+  void continueEraseGesture(ui.Offset screenPos) {
+    final curr = screenToWorld(screenPos);
+    final prev = _lastEraseWorld;
+    _eraserCursorWorld = curr;
+    _lastEraseWorld = curr;
+    if (prev == null) {
+      _applyEraseAtWorld(curr);
+      notifyListeners();
+      return;
+    }
+
+    final dist = (curr - prev).distance;
+    final step = math.max(1.5, _eraserRadiusPt * 0.45);
+    final steps = math.max(1, (dist / step).ceil());
+    for (var i = 1; i <= steps; i++) {
+      final t = i / steps;
+      final sample = ui.Offset(
+        prev.dx + (curr.dx - prev.dx) * t,
+        prev.dy + (curr.dy - prev.dy) * t,
+      );
+      _applyEraseAtWorld(sample);
+    }
+    notifyListeners();
+  }
+
+  Future<void> finishEraseGesture() async {
+    _lastEraseWorld = null;
+    if (_tool != CanvasTool.eraser) {
+      _eraserCursorWorld = null;
+    }
+    final toDelete = Set<String>.from(_pendingEraseDeletedIds);
+    final toUpsertIds = Set<String>.from(_pendingEraseUpsertedIds);
+    _pendingEraseDeletedIds.clear();
+    _pendingEraseUpsertedIds.clear();
+    _eraseOriginalStrokeIds.clear();
+    notifyListeners();
+
+    for (final id in toDelete) {
+      await _repo.deleteStroke(item.id, id);
+    }
+    if (toUpsertIds.isNotEmpty) {
+      for (final s in _canvas.strokes) {
+        if (toUpsertIds.contains(s.id)) {
+          await _repo.upsertStroke(item.id, s);
+        }
+      }
+    }
+  }
+
+  void _applyEraseAtWorld(ui.Offset worldPos) {
+    if (_layout.pages.isEmpty || _canvas.strokes.isEmpty) return;
+
+    var mutated = false;
+    final nextStrokes = <StrokeModel>[];
+    final nowMicros = DateTime.now().microsecondsSinceEpoch;
+
+    for (final s in _canvas.strokes) {
+      if (s.pageIndex < 0 || s.pageIndex >= _layout.pages.length) {
+        nextStrokes.add(s);
+        continue;
+      }
+      final origin = _layout.pages[s.pageIndex].pdfWorldRect;
+      final lx = worldPos.dx - origin.x;
+      final ly = worldPos.dy - origin.y;
+      final radius = _eraserRadiusPt + s.baseWidthPt * 0.35;
+
+      // O(1) bbox reject
+      if (lx < s.bbox.x - radius ||
+          lx > s.bbox.maxX + radius ||
+          ly < s.bbox.y - radius ||
+          ly > s.bbox.maxY + radius) {
+        nextStrokes.add(s);
+        continue;
+      }
+
+      if (_eraserMode == EraserMode.wholeStroke) {
+        if (_strokeHitsPoint(s, lx, ly, radius * radius)) {
+          mutated = true;
+          _markStrokeRemovedDuringErase(s.id);
+          continue;
+        }
+        nextStrokes.add(s);
+      } else {
+        final pieces = clipPolylineOutsideCircle(s.points, lx, ly, radius);
+        if (pieces == null) {
+          nextStrokes.add(s);
+          continue;
+        }
+        mutated = true;
+        _markStrokeRemovedDuringErase(s.id);
+        for (final piece in pieces) {
+          final pieceId = 'st_${nowMicros}_${++_splitPieceCounter}';
+          final splitStroke = s.copyWith(
+            id: pieceId,
+            points: piece,
+            bbox: StrokeModel.computeBbox(piece, s.baseWidthPt + 2.0),
+          );
+          nextStrokes.add(splitStroke);
+          _pendingEraseUpsertedIds.add(pieceId);
+        }
+      }
+    }
+
+    if (mutated) {
+      _canvas = _canvas.copyWith(strokes: nextStrokes);
+    }
+  }
+
+  void _markStrokeRemovedDuringErase(String strokeId) {
+    _selectedStrokeIds.remove(strokeId);
+    if (_eraseOriginalStrokeIds.contains(strokeId)) {
+      _pendingEraseDeletedIds.add(strokeId);
+    } else {
+      _pendingEraseUpsertedIds.remove(strokeId);
+    }
+  }
+
+  /// Clips a stroke polyline against an eraser circle `(cx, cy, radius)`.
+  /// Returns `null` if untouched; otherwise returns 0..N surviving disjoint pieces
+  /// with exact linearly-interpolated boundary points (including pressure).
+  static List<List<StrokePoint>>? clipPolylineOutsideCircle(
+    List<StrokePoint> pts,
+    double cx,
+    double cy,
+    double radius,
+  ) {
+    if (pts.isEmpty) return null;
+    final r2 = radius * radius;
+    if (pts.length == 1) {
+      final dx = pts[0].x - cx;
+      final dy = pts[0].y - cy;
+      return dx * dx + dy * dy <= r2 ? const [] : null;
+    }
+
+    var touched = false;
+    final pieces = <List<StrokePoint>>[];
+    var cur = <StrokePoint>[];
+
+    void appendPt(StrokePoint p) {
+      if (cur.isNotEmpty) {
+        final last = cur.last;
+        final dx = p.x - last.x;
+        final dy = p.y - last.y;
+        if (dx * dx + dy * dy < 1e-4) return;
+      }
+      cur.add(p);
+    }
+
+    void flushCur() {
+      if (cur.length >= 2 && _polylineLength(cur) >= 0.6) {
+        pieces.add(cur);
+      }
+      cur = <StrokePoint>[];
+    }
+
+    for (var i = 0; i < pts.length - 1; i++) {
+      final a = pts[i];
+      final b = pts[i + 1];
+      final dx = b.x - a.x;
+      final dy = b.y - a.y;
+      final fx = a.x - cx;
+      final fy = a.y - cy;
+      final qa = dx * dx + dy * dy;
+
+      if (qa < 1e-8) {
+        if (fx * fx + fy * fy <= r2) {
+          touched = true;
+          flushCur();
+        } else {
+          appendPt(a);
+          appendPt(b);
+        }
+        continue;
+      }
+
+      final qb = 2.0 * (fx * dx + fy * dy);
+      final qc = fx * fx + fy * fy - r2;
+      final disc = qb * qb - 4.0 * qa * qc;
+      if (disc <= 0.0) {
+        appendPt(a);
+        appendPt(b);
+        continue;
+      }
+
+      final sqrtDisc = math.sqrt(disc);
+      final t1 = (-qb - sqrtDisc) / (2.0 * qa);
+      final t2 = (-qb + sqrtDisc) / (2.0 * qa);
+      final u1 = t1.clamp(0.0, 1.0);
+      final u2 = t2.clamp(0.0, 1.0);
+
+      if (u2 <= u1 + 1e-5) {
+        appendPt(a);
+        appendPt(b);
+        continue;
+      }
+
+      touched = true;
+      if (u1 > 1e-4) {
+        appendPt(a);
+        appendPt(_lerpStrokePoint(a, b, u1));
+        flushCur();
+      } else {
+        flushCur();
+      }
+
+      if (u2 < 1.0 - 1e-4) {
+        appendPt(_lerpStrokePoint(a, b, u2));
+        appendPt(b);
+      }
+    }
+
+    flushCur();
+    return touched ? pieces : null;
+  }
+
+  static StrokePoint _lerpStrokePoint(StrokePoint a, StrokePoint b, double t) =>
+      StrokePoint(
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        pressure: a.pressure + (b.pressure - a.pressure) * t,
+        tiltX: a.tiltX + (b.tiltX - a.tiltX) * t,
+        tiltY: a.tiltY + (b.tiltY - a.tiltY) * t,
+        dtMs: (a.dtMs + (b.dtMs - a.dtMs) * t).round(),
+      );
+
+  static double _polylineLength(List<StrokePoint> pts) {
+    var total = 0.0;
+    for (var i = 1; i < pts.length; i++) {
+      final dx = pts[i].x - pts[i - 1].x;
+      final dy = pts[i].y - pts[i - 1].y;
+      total += math.sqrt(dx * dx + dy * dy);
+    }
+    return total;
+  }
+
+  // ---- Ink Lasso Selection & Multi-Stroke Drag ----
+
+  ui.Rect? get selectedStrokesWorldBounds {
+    if (_selectedStrokeIds.isEmpty || _layout.pages.isEmpty) return null;
+    var minX = double.infinity;
+    var minY = double.infinity;
+    var maxX = double.negativeInfinity;
+    var maxY = double.negativeInfinity;
+    var found = false;
+
+    for (final s in _canvas.strokes) {
+      if (!_selectedStrokeIds.contains(s.id)) continue;
+      if (s.pageIndex < 0 || s.pageIndex >= _layout.pages.length) continue;
+      final origin = _layout.pages[s.pageIndex].pdfWorldRect;
+      minX = math.min(minX, origin.x + s.bbox.x);
+      minY = math.min(minY, origin.y + s.bbox.y);
+      maxX = math.max(maxX, origin.x + s.bbox.maxX);
+      maxY = math.max(maxY, origin.y + s.bbox.maxY);
+      found = true;
+    }
+    if (!found) return null;
+    return ui.Rect.fromLTRB(minX - 4.0, minY - 4.0, maxX + 4.0, maxY + 4.0);
+  }
+
+  LassoHitPart? hitTestLassoSelection(double wx, double wy) {
+    final bounds = selectedStrokesWorldBounds;
+    if (bounds == null) return null;
+    final hitR = (11.0 / _zoom).clamp(5.0, 26.0);
+    final dxDel = wx - bounds.right;
+    final dyDel = wy - bounds.top;
+    if (dxDel * dxDel + dyDel * dyDel <= hitR * hitR * 1.4) {
+      return LassoHitPart.deleteButton;
+    }
+    if (bounds.inflate(6.0 / _zoom).contains(ui.Offset(wx, wy))) {
+      return LassoHitPart.moveBody;
+    }
+    return null;
+  }
+
+  void beginLasso(ui.Offset screenPos) {
+    _selectedStrokeIds.clear();
+    _activeLassoWorld
+      ..clear()
+      ..add(screenToWorld(screenPos));
+    notifyListeners();
+  }
+
+  void appendLassoPoint(ui.Offset screenPos) {
+    final w = screenToWorld(screenPos);
+    if (_activeLassoWorld.isNotEmpty) {
+      final minDist = 2.0 / _zoom;
+      if ((w - _activeLassoWorld.last).distance < minDist) return;
+    }
+    _activeLassoWorld.add(w);
+    notifyListeners();
+  }
+
+  void endLasso() {
+    if (_activeLassoWorld.length >= 3 && _layout.pages.isNotEmpty) {
+      var minX = double.infinity;
+      var minY = double.infinity;
+      var maxX = double.negativeInfinity;
+      var maxY = double.negativeInfinity;
+      for (final p in _activeLassoWorld) {
+        if (p.dx < minX) minX = p.dx;
+        if (p.dy < minY) minY = p.dy;
+        if (p.dx > maxX) maxX = p.dx;
+        if (p.dy > maxY) maxY = p.dy;
+      }
+      final polyBounds = ui.Rect.fromLTRB(minX, minY, maxX, maxY);
+      if (polyBounds.width > 3.0 / _zoom || polyBounds.height > 3.0 / _zoom) {
+        for (final s in _canvas.strokes) {
+          if (s.pageIndex < 0 || s.pageIndex >= _layout.pages.length) continue;
+          final origin = _layout.pages[s.pageIndex].pdfWorldRect;
+          final strokeRect = ui.Rect.fromLTWH(
+            origin.x + s.bbox.x,
+            origin.y + s.bbox.y,
+            s.bbox.w,
+            s.bbox.h,
+          );
+          if (!strokeRect.overlaps(polyBounds)) continue;
+          if (_strokeInsidePolygon(s, origin, _activeLassoWorld)) {
+            _selectedStrokeIds.add(s.id);
+          }
+        }
+      }
+    }
+    _activeLassoWorld.clear();
+    notifyListeners();
+  }
+
+  void clearLassoSelection() {
+    if (_selectedStrokeIds.isEmpty && _activeLassoWorld.isEmpty) return;
+    _selectedStrokeIds.clear();
+    _activeLassoWorld.clear();
+    notifyListeners();
+  }
+
+  void moveSelectedStrokesLocally(ui.Offset worldDelta) {
+    if (_selectedStrokeIds.isEmpty) return;
+    final dx = worldDelta.dx;
+    final dy = worldDelta.dy;
+    final nextStrokes = <StrokeModel>[];
+    for (final s in _canvas.strokes) {
+      if (!_selectedStrokeIds.contains(s.id)) {
+        nextStrokes.add(s);
+        continue;
+      }
+      final movedPts = [
+        for (final p in s.points)
+          StrokePoint(
+            x: p.x + dx,
+            y: p.y + dy,
+            pressure: p.pressure,
+            tiltX: p.tiltX,
+            tiltY: p.tiltY,
+            dtMs: p.dtMs,
+          ),
+      ];
+      nextStrokes.add(
+        s.copyWith(
+          points: movedPts,
+          bbox: RectPt(
+            x: s.bbox.x + dx,
+            y: s.bbox.y + dy,
+            w: s.bbox.w,
+            h: s.bbox.h,
+          ),
+        ),
+      );
+    }
+    _canvas = _canvas.copyWith(strokes: nextStrokes);
+    notifyListeners();
+  }
+
+  Future<void> commitSelectedStrokes() async {
+    if (_selectedStrokeIds.isEmpty || _layout.pages.isEmpty) return;
+    final updatedStrokes = <StrokeModel>[];
+    final toPersist = <StrokeModel>[];
+
+    for (final s in _canvas.strokes) {
+      if (!_selectedStrokeIds.contains(s.id)) {
+        updatedStrokes.add(s);
+        continue;
+      }
+      var finalStroke = s;
+      if (s.pageIndex >= 0 && s.pageIndex < _layout.pages.length) {
+        final oldOrigin = _layout.pages[s.pageIndex].pdfWorldRect;
+        final centerWx = oldOrigin.x + s.bbox.x + s.bbox.w * 0.5;
+        final centerWy = oldOrigin.y + s.bbox.y + s.bbox.h * 0.5;
+        final mapped = _layout.worldToPageLocal(centerWx, centerWy);
+        if (mapped != null && mapped.pageIndex != s.pageIndex) {
+          final newOrigin = _layout.pages[mapped.pageIndex].pdfWorldRect;
+          final shiftX = oldOrigin.x - newOrigin.x;
+          final shiftY = oldOrigin.y - newOrigin.y;
+          final reanchoredPts = [
+            for (final p in s.points)
+              StrokePoint(
+                x: p.x + shiftX,
+                y: p.y + shiftY,
+                pressure: p.pressure,
+                tiltX: p.tiltX,
+                tiltY: p.tiltY,
+                dtMs: p.dtMs,
+              ),
+          ];
+          finalStroke = s.copyWith(
+            pageIndex: mapped.pageIndex,
+            points: reanchoredPts,
+            bbox: StrokeModel.computeBbox(reanchoredPts, s.baseWidthPt + 2.0),
+          );
+        } else {
+          finalStroke = s.copyWith(
+            bbox: StrokeModel.computeBbox(s.points, s.baseWidthPt + 2.0),
+          );
+        }
+      }
+      updatedStrokes.add(finalStroke);
+      toPersist.add(finalStroke);
+    }
+
+    _canvas = _canvas.copyWith(strokes: updatedStrokes);
+    notifyListeners();
+    for (final s in toPersist) {
+      await _repo.upsertStroke(item.id, s);
+    }
+  }
+
+  Future<void> recolorSelectedStrokes(int argb) async {
+    if (_selectedStrokeIds.isEmpty) return;
+    final toPersist = <StrokeModel>[];
+    final nextStrokes = [
+      for (final s in _canvas.strokes)
+        if (_selectedStrokeIds.contains(s.id))
+          () {
+            final updated = s.copyWith(colorArgb: argb);
+            toPersist.add(updated);
+            return updated;
+          }()
+        else
+          s,
+    ];
+    _canvas = _canvas.copyWith(strokes: nextStrokes);
+    notifyListeners();
+    for (final s in toPersist) {
+      await _repo.upsertStroke(item.id, s);
+    }
+  }
+
+  Future<void> deleteSelectedStrokes() async {
+    if (_selectedStrokeIds.isEmpty) return;
+    final delIds = Set<String>.from(_selectedStrokeIds);
+    _selectedStrokeIds.clear();
+    _canvas = _canvas.copyWith(
+      strokes: _canvas.strokes.where((s) => !delIds.contains(s.id)).toList(),
+    );
+    notifyListeners();
+    for (final id in delIds) {
+      await _repo.deleteStroke(item.id, id);
+    }
+  }
+
+  static bool _strokeInsidePolygon(
+    StrokeModel s,
+    RectPt origin,
+    List<ui.Offset> poly,
+  ) {
+    final pts = s.points;
+    if (pts.isEmpty) return false;
+    var total = 0;
+    var inside = 0;
+
+    void testPt(double lx, double ly) {
+      total++;
+      if (_pointInPolygon(origin.x + lx, origin.y + ly, poly)) {
+        inside++;
+      }
+    }
+
+    for (var i = 0; i < pts.length; i++) {
+      testPt(pts[i].x, pts[i].y);
+      if (i + 1 < pts.length) {
+        final a = pts[i];
+        final b = pts[i + 1];
+        final dist = math.sqrt(
+          (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y),
+        );
+        final sub = (dist / 12.0).floor().clamp(0, 16);
+        for (var k = 1; k <= sub; k++) {
+          final t = k / (sub + 1);
+          testPt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+        }
+      }
+    }
+    return total > 0 && inside * 100 >= total * 45;
+  }
+
+  static bool _pointInPolygon(double x, double y, List<ui.Offset> poly) {
+    var inside = false;
+    final n = poly.length;
+    for (var i = 0, j = n - 1; i < n; j = i++) {
+      final xi = poly[i].dx;
+      final yi = poly[i].dy;
+      final xj = poly[j].dx;
+      final yj = poly[j].dy;
+      final denom = yj - yi;
+      final intersects =
+          ((yi > y) != (yj > y)) &&
+          (x < (xj - xi) * (y - yi) / (denom == 0.0 ? 1e-9 : denom) + xi);
+      if (intersects) inside = !inside;
+    }
+    return inside;
+  }
+
+  static bool _strokeHitsPoint(StrokeModel s, double px, double py, double r2) {
+    final pts = s.points;
+    if (pts.isEmpty) return false;
+    if (pts.length == 1) {
+      final dx = px - pts[0].x;
+      final dy = py - pts[0].y;
+      return dx * dx + dy * dy <= r2;
+    }
+    for (var i = 0; i < pts.length - 1; i++) {
+      final a = pts[i];
+      final b = pts[i + 1];
+      final abx = b.x - a.x;
+      final aby = b.y - a.y;
+      final lenSq = abx * abx + aby * aby;
+      final t = lenSq <= 1e-6
+          ? 0.0
+          : (((px - a.x) * abx + (py - a.y) * aby) / lenSq).clamp(0.0, 1.0);
+      final cx = a.x + t * abx;
+      final cy = a.y + t * aby;
+      final dx = px - cx;
+      final dy = py - cy;
+      if (dx * dx + dy * dy <= r2) return true;
+    }
+    return false;
+  }
+
+  // ---- Native PDF Text Selection & Margin Derivation ----
+
+  void beginTextSelection(ui.Offset screenPos) {
+    final world = screenToWorld(screenPos);
+    final mapped = _layout.worldToPageLocal(world.dx, world.dy);
+    if (mapped == null) return;
+    final charIdx = _nearestCharIndex(
+      mapped.pageIndex,
+      mapped.localX,
+      mapped.localY,
+    );
+    if (charIdx == null) {
+      _selPage = null;
+      _selAnchorChar = null;
+      _selectionDraft = null;
+      notifyListeners();
+      return;
+    }
+    _selPage = mapped.pageIndex;
+    _selAnchorChar = charIdx;
+    _updateTextSelectionRange(mapped.pageIndex, charIdx, charIdx);
+  }
+
+  void updateTextSelection(ui.Offset screenPos) {
+    final pageIdx = _selPage;
+    final anchor = _selAnchorChar;
+    if (pageIdx == null || anchor == null) return;
+    final world = screenToWorld(screenPos);
+    final p = _layout.pages[pageIdx];
+    final lx = world.dx - p.pdfWorldRect.x;
+    final ly = world.dy - p.pdfWorldRect.y;
+    final endIdx = _nearestCharIndex(pageIdx, lx, ly);
+    if (endIdx == null) return;
+    _updateTextSelectionRange(pageIdx, anchor, endIdx);
+  }
+
+  void clearTextSelection() {
+    if (_selectionDraft == null && _selPage == null) return;
+    _selPage = null;
+    _selAnchorChar = null;
+    _selectionDraft = null;
+    notifyListeners();
+  }
+
+  int? _nearestCharIndex(int pageIndex, double lx, double ly) {
+    final raw = _pdfPageTexts[pageIndex];
+    if (raw == null || raw.charRects.isEmpty) return null;
+    final pageH = _pageMetrics[pageIndex].heightPt;
+    final pdfY = pageH - ly;
+
+    var bestIdx = -1;
+    var bestDist = double.infinity;
+    for (var i = 0; i < raw.charRects.length; i++) {
+      final r = raw.charRects[i];
+      if (r.isEmpty) continue;
+      final cx = (r.left + r.right) * 0.5;
+      final cy = (r.top + r.bottom) * 0.5;
+      final dx = lx - cx;
+      final dy = (pdfY - cy) * 2.2;
+      final d2 = dx * dx + dy * dy;
+      if (d2 < bestDist) {
+        bestDist = d2;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0 || bestDist > 1600) return null;
+    return bestIdx;
+  }
+
+  void _updateTextSelectionRange(int pageIndex, int a, int b) {
+    final raw = _pdfPageTexts[pageIndex];
+    if (raw == null) return;
+    final start = math.min(a, b).clamp(0, raw.fullText.length - 1);
+    final end = math.max(a, b).clamp(0, raw.fullText.length - 1);
+    final pageH = _pageMetrics[pageIndex].heightPt;
+
+    final lineRects = <RectPt>[];
+    RectPt? current;
+    for (var i = start; i <= end && i < raw.charRects.length; i++) {
+      final cr = raw.charRects[i];
+      if (cr.isEmpty) continue;
+      final local = RectPt(
+        x: cr.left,
+        y: pageH - cr.top,
+        w: cr.right - cr.left,
+        h: cr.top - cr.bottom,
+      );
+      if (current == null) {
+        current = local;
+      } else if ((local.y - current.y).abs() <
+              math.max(local.h, current.h) * 0.65 &&
+          local.x >= current.x - 4) {
+        current = RectPt.fromMinMax(
+          math.min(current.x, local.x),
+          math.min(current.y, local.y),
+          math.max(current.maxX, local.maxX),
+          math.max(current.maxY, local.maxY),
+        );
+      } else {
+        lineRects.add(current);
+        current = local;
+      }
+    }
+    if (current != null) lineRects.add(current);
+
+    final text = raw.fullText.substring(start, end + 1).trim();
+    _selectionDraft = TextSelectionDraft(
+      pageIndex: pageIndex,
+      rects: lineRects,
+      text: text,
+    );
+    notifyListeners();
+  }
+
+  Future<HighlightModel?> commitSelectionHighlight({
+    int colorArgb = 0x66FDE047,
+    String? linkedNoteId,
+  }) async {
+    final draft = _selectionDraft;
+    if (draft == null || draft.rects.isEmpty) return null;
+    final hl = HighlightModel(
+      id: 'hl_${DateTime.now().microsecondsSinceEpoch}',
+      pageIndex: draft.pageIndex,
+      rects: draft.rects,
+      selectedText: draft.text,
+      colorArgb: colorArgb,
+      linkedNoteId: linkedNoteId,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    _canvas = _canvas.copyWith(highlights: [..._canvas.highlights, hl]);
+    _selectionDraft = null;
+    notifyListeners();
+    await _repo.upsertHighlight(item.id, hl);
+    return hl;
+  }
+
+  Future<void> deriveFromSelectionInMargin() async {
+    final draft = _selectionDraft;
+    if (draft == null || draft.rects.isEmpty) return;
+    final target = draft.boundingRect;
+    final pageW = _pageMetrics[draft.pageIndex].widthPt;
+    final quote = draft.text.length > 90
+        ? '${draft.text.substring(0, 90)}…'
+        : draft.text;
+
+    final noteId = 'nt_${DateTime.now().microsecondsSinceEpoch}';
+    final note = NoteBlockModel(
+      id: noteId,
+      format: NoteFormat.typst,
+      anchor: SpatialAnchor(
+        pageIndex: draft.pageIndex,
+        xPt: pageW + 24.0,
+        yPt: math.max(12.0, target.y - 12.0),
+        widthPt: 380.0,
+        targetRect: target,
+        showConnector: true,
+      ),
+      content: '= 推导笔记\n#text(fill: luma(95), size: 9pt)["$quote"]\n\n\$  \$',
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    await commitSelectionHighlight(linkedNoteId: noteId);
+    await _saveAndSelectNote(note, openEditor: true);
+  }
+
+  Future<void> deleteHighlight(String id) async {
+    _canvas = _canvas.copyWith(
+      highlights: _canvas.highlights.where((h) => h.id != id).toList(),
+    );
+    notifyListeners();
+    await _repo.deleteHighlight(item.id, id);
+  }
+
+  // ---- Spatial Typst & Markdown Note Blocks ----
+
+  Future<void> createNoteAtScreen(
+    ui.Offset screenPos, {
+    NoteFormat? format,
+  }) async {
+    final world = screenToWorld(screenPos);
+    final mapped = _layout.worldToPageLocal(world.dx, world.dy);
+    if (mapped == null) return;
+
+    final fmt = format ?? _preferredNoteFormat;
+    final defaultContent = fmt == NoteFormat.typst
+        ? '= 公式推导\n\$ integral_0^oo e^(-x^2) dif x = sqrt(pi) / 2 \$'
+        : '### 批注笔记\n- 关键观察：\$\nabla_\\theta \\mathcal{L}(\\theta) = 0\$';
+
+    final note = NoteBlockModel(
+      id: 'nt_${DateTime.now().microsecondsSinceEpoch}',
+      format: fmt,
+      anchor: SpatialAnchor(
+        pageIndex: mapped.pageIndex,
+        xPt: mapped.localX,
+        yPt: mapped.localY,
+        widthPt: 340.0,
+        showConnector: false,
+      ),
+      content: defaultContent,
+      style: const NoteStyle(),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    _tool = CanvasTool.panSelect;
+    await _saveAndSelectNote(note, openEditor: true);
+  }
+
+  Future<void> _saveAndSelectNote(
+    NoteBlockModel note, {
+    bool openEditor = false,
+  }) async {
+    final saved = await _repo.upsertNote(item.id, note);
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == saved.id);
+    if (idx >= 0) {
+      list[idx] = saved;
+    } else {
+      list.add(saved);
+    }
+    _canvas = _canvas.copyWith(notes: list);
+    _selectedNoteId = saved.id;
+    _selectedImageId = null;
+    if (openEditor) _editingNoteId = saved.id;
+    notifyListeners();
+    await renderNote(saved);
+  }
+
+  void selectNote(String? noteId, {bool openEditor = false}) {
+    _selectedNoteId = noteId;
+    if (noteId != null) _selectedImageId = null;
+    if (openEditor) {
+      _editingNoteId = noteId;
+    } else if (noteId == null) {
+      _editingNoteId = null;
+    }
+    notifyListeners();
+  }
+
+  void closeNoteEditor() {
+    _editingNoteId = null;
+    notifyListeners();
+  }
+
+  void updateEditingNoteContent(String noteId, String newContent) {
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == noteId);
+    if (idx < 0) return;
+    final updated = list[idx].copyWith(
+      content: newContent,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    list[idx] = updated;
+    _canvas = _canvas.copyWith(notes: list);
+    notifyListeners();
+
+    _noteDebounce?.cancel();
+    _noteDebounce = Timer(const Duration(milliseconds: 130), () async {
+      if (_disposed) return;
+      await _repo.upsertNote(item.id, updated);
+      await renderNote(updated);
+    });
+  }
+
+  Future<void> updateNoteFormat(String noteId, NoteFormat format) async {
+    _preferredNoteFormat = format;
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == noteId);
+    if (idx < 0) return;
+    final updated = list[idx].copyWith(format: format);
+    list[idx] = updated;
+    _canvas = _canvas.copyWith(notes: list);
+    notifyListeners();
+    await _repo.upsertNote(item.id, updated);
+    await renderNote(updated);
+  }
+
+  Future<void> updateNoteStyle(String noteId, NoteStyle style) async {
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == noteId);
+    if (idx < 0) return;
+    final updated = list[idx].copyWith(style: style);
+    list[idx] = updated;
+    _canvas = _canvas.copyWith(notes: list);
+    notifyListeners();
+    await _repo.upsertNote(item.id, updated);
+  }
+
+  void moveNoteLocally(String noteId, ui.Offset worldDelta) {
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == noteId);
+    if (idx < 0) return;
+    final old = list[idx];
+    list[idx] = old.copyWith(
+      anchor: old.anchor.copyWith(
+        xPt: old.anchor.xPt + worldDelta.dx,
+        yPt: old.anchor.yPt + worldDelta.dy,
+      ),
+    );
+    _canvas = _canvas.copyWith(notes: list);
+    notifyListeners();
+  }
+
+  void resizeNoteWidthLocally(String noteId, double worldDx) {
+    final list = List<NoteBlockModel>.from(_canvas.notes);
+    final idx = list.indexWhere((n) => n.id == noteId);
+    if (idx < 0) return;
+    final old = list[idx];
+    final nextW = (old.anchor.widthPt + worldDx).clamp(140.0, 1200.0);
+    list[idx] = old.copyWith(anchor: old.anchor.copyWith(widthPt: nextW));
+    _canvas = _canvas.copyWith(notes: list);
+    notifyListeners();
+  }
+
+  Future<void> commitNoteAnchor(String noteId, {bool rerender = false}) async {
+    final note = _canvas.notes.where((n) => n.id == noteId).firstOrNull;
+    if (note == null) return;
+    await _repo.updateNoteAnchor(item.id, note.id, note.anchor);
+    if (rerender) {
+      await renderNote(note);
+    }
+  }
+
+  Future<void> deleteNote(String noteId) async {
+    _canvas = _canvas.copyWith(
+      notes: _canvas.notes.where((n) => n.id != noteId).toList(),
+    );
+    if (_selectedNoteId == noteId) _selectedNoteId = null;
+    if (_editingNoteId == noteId) _editingNoteId = null;
+    final oldR = _noteRenders.remove(noteId);
+    final oldValid = _lastValidNoteImages.remove(noteId);
+    if (oldR?.image != null) oldR!.image!.dispose();
+    if (oldValid != null && oldValid != oldR?.image) oldValid.dispose();
+    notifyListeners();
+    await _repo.deleteNote(item.id, noteId);
+  }
+
+  Future<void> renderAllNotes() async {
+    for (final n in List<NoteBlockModel>.from(_canvas.notes)) {
+      if (_disposed) return;
+      await renderNote(n);
+    }
+  }
+
+  Future<void> renderNote(NoteBlockModel note) async {
+    final seq = (_noteRenderSeq[note.id] ?? 0) + 1;
+    _noteRenderSeq[note.id] = seq;
+    final dpi = (_zoom * _effectiveDpr * 1.2).clamp(2.6, 5.5);
+    try {
+      final res = await _repo.renderNoteBlock(
+        format: note.format,
+        source: note.content,
+        preamble: _canvas.preamble,
+        widthPt: note.anchor.widthPt,
+        dpiScale: dpi,
+        darkMode: false,
+      );
+      if (_disposed || _noteRenderSeq[note.id] != seq) {
+        res.image?.dispose();
+        return;
+      }
+      final prev = _noteRenders[note.id];
+      _noteRenders[note.id] = res;
+      if (res.ok && res.image != null) {
+        final prevValid = _lastValidNoteImages[note.id];
+        _lastValidNoteImages[note.id] = res.image!;
+        if (prevValid != null && prevValid != res.image) {
+          prevValid.dispose();
+        }
+      } else if (prev?.image != null &&
+          prev!.image != _lastValidNoteImages[note.id]) {
+        prev.image?.dispose();
+      }
+      notifyListeners();
+    } catch (_) {
+      // Preserve last valid rendered image
+    }
+  }
+
+  // ---- Spatial Visual Assets (Decoded into GPU ui.Image Cache) ----
+
+  Future<void> _ensureImageDecoded(ImageBlockModel img) async {
+    final key = '${img.imgSha256}.${img.ext}';
+    if (_decodedImages.containsKey(key) || _decodingImages.contains(key)) {
+      return;
+    }
+    _decodingImages.add(key);
+    try {
+      final path = _imagePaths.putIfAbsent(
+        key,
+        () => _repo.resolveImagePath(img.imgSha256, img.ext) ?? '',
+      );
+      if (path.isEmpty || !File(path).existsSync()) return;
+      final bytes = await File(path).readAsBytes();
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      codec.dispose();
+      if (_disposed) {
+        frame.image.dispose();
+        return;
+      }
+      _decodedImages[key] = frame.image;
+      notifyListeners();
+    } catch (_) {
+      // Ignore corrupt/missing images cleanly
+    } finally {
+      _decodingImages.remove(key);
+    }
+  }
+
+  Future<void> pasteClipboardImage(Size viewportSize) async {
+    final clip = await _clipboard.readClipboardImage();
+    if (clip == null) {
+      _flash('剪贴板中未检测到图片（Linux 需安装 wl-paste 或 xclip）');
+      return;
+    }
+    final stored = await _repo.putImageBytes(clip.bytes, ext: clip.ext);
+    await _insertStoredImage(
+      stored.sha256,
+      stored.ext,
+      stored.path,
+      viewportSize,
+    );
+    _flash('已从剪贴板粘贴图片');
+  }
+
+  Future<void> addImageFile(String filePath, Size viewportSize) async {
+    final stored = await _repo.putImageFile(filePath);
+    await _insertStoredImage(
+      stored.sha256,
+      stored.ext,
+      stored.path,
+      viewportSize,
+    );
+    _flash('已插入图片素材');
+  }
+
+  Future<void> _insertStoredImage(
+    String sha256,
+    String ext,
+    String diskPath,
+    Size viewportSize,
+  ) async {
+    final centerWorld = screenToWorld(
+      ui.Offset(viewportSize.width * 0.65, viewportSize.height * 0.42),
+    );
+    final mapped = _layout.worldToPageLocal(centerWorld.dx, centerWorld.dy);
+    final pageIdx = mapped?.pageIndex ?? 0;
+    final pageW = _pageMetrics.isNotEmpty
+        ? _pageMetrics[pageIdx].widthPt
+        : 595.0;
+
+    var aspect = 1.5;
+    try {
+      final rawBytes = await File(diskPath).readAsBytes();
+      final codec = await ui.instantiateImageCodec(rawBytes);
+      final frame = await codec.getNextFrame();
+      aspect = frame.image.width / math.max(1, frame.image.height);
+      _decodedImages['$sha256.$ext'] = frame.image;
+      codec.dispose();
+    } catch (_) {}
+
+    const widthPt = 320.0;
+    final heightPt = (widthPt / aspect).clamp(60.0, 560.0);
+
+    final img = ImageBlockModel(
+      id: 'img_${DateTime.now().microsecondsSinceEpoch}',
+      imgSha256: sha256,
+      ext: ext,
+      pageIndex: pageIdx,
+      xPt: mapped != null ? mapped.localX : pageW + 30.0,
+      yPt: mapped != null ? mapped.localY : 80.0,
+      widthPt: widthPt,
+      heightPt: heightPt,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    final saved = await _repo.upsertImage(item.id, img);
+    _imagePaths['${saved.imgSha256}.${saved.ext}'] = diskPath;
+    _canvas = _canvas.copyWith(images: [..._canvas.images, saved]);
+    _selectedImageId = saved.id;
+    _selectedNoteId = null;
+    _editingNoteId = null;
+    notifyListeners();
+  }
+
+  void selectImage(String? imageId) {
+    _selectedImageId = imageId;
+    if (imageId != null) {
+      _selectedNoteId = null;
+      _editingNoteId = null;
+    }
+    notifyListeners();
+  }
+
+  void moveImageLocally(String imageId, ui.Offset worldDelta) {
+    final list = List<ImageBlockModel>.from(_canvas.images);
+    final idx = list.indexWhere((i) => i.id == imageId);
+    if (idx < 0) return;
+    final old = list[idx];
+    list[idx] = old.copyWith(
+      xPt: old.xPt + worldDelta.dx,
+      yPt: old.yPt + worldDelta.dy,
+    );
+    _canvas = _canvas.copyWith(images: list);
+    notifyListeners();
+  }
+
+  void resizeImageLocally(String imageId, ui.Offset worldDelta) {
+    final list = List<ImageBlockModel>.from(_canvas.images);
+    final idx = list.indexWhere((i) => i.id == imageId);
+    if (idx < 0) return;
+    final old = list[idx];
+    final ratio = old.widthPt / math.max(1.0, old.heightPt);
+    final newW = (old.widthPt + worldDelta.dx).clamp(60.0, 2400.0);
+    list[idx] = old.copyWith(widthPt: newW, heightPt: newW / ratio);
+    _canvas = _canvas.copyWith(images: list);
+    notifyListeners();
+  }
+
+  Future<void> commitImage(String imageId) async {
+    final img = _canvas.images.where((i) => i.id == imageId).firstOrNull;
+    if (img == null) return;
+    await _repo.upsertImage(item.id, img);
+  }
+
+  Future<void> deleteImage(String imageId) async {
+    _canvas = _canvas.copyWith(
+      images: _canvas.images.where((i) => i.id != imageId).toList(),
+    );
+    if (_selectedImageId == imageId) _selectedImageId = null;
+    notifyListeners();
+    await _repo.deleteImage(item.id, imageId);
+  }
+
+  void _flash(String msg) {
+    _toastMessage = msg;
+    notifyListeners();
+  }
+
+  void clearToast() {
+    _toastMessage = null;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _noteDebounce?.cancel();
+    _lodDebounce?.cancel();
+    for (final img in _pdfBaseImages.values) {
+      img.dispose();
+    }
+    _pdfBaseImages.clear();
+    _clearHighResTile();
+    for (final img in _decodedImages.values) {
+      img.dispose();
+    }
+    _decodedImages.clear();
+    final disposedImages = <ui.Image>{};
+    for (final r in _noteRenders.values) {
+      if (r.image != null && disposedImages.add(r.image!)) {
+        r.image!.dispose();
+      }
+    }
+    for (final img in _lastValidNoteImages.values) {
+      if (disposedImages.add(img)) {
+        img.dispose();
+      }
+    }
+    _pdfDoc?.dispose();
+    super.dispose();
+  }
+}
