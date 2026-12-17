@@ -157,6 +157,17 @@ class LibraryViewModel extends ChangeNotifier {
     }
   }
 
+  /// Refresh library state cleanly after background cloud sync merges remote CRDT ops
+  /// without flashing the loading indicator or re-triggering local Zotero detection.
+  Future<void> reloadSilently() async {
+    try {
+      await _reloadAll();
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Silent library reload after sync failed: $e');
+    }
+  }
+
   FilterQuery buildActiveFilter() {
     if (_scope == LibraryScope.smartFilter && _activeSmartFilter != null) {
       final base = _activeSmartFilter!.query;

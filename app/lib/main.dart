@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -9,14 +10,18 @@ import 'package:pdfrx/pdfrx.dart';
 
 import 'data/repositories/canvas_repository.dart';
 import 'data/repositories/library_repository.dart';
+import 'data/repositories/sync_repository.dart';
 import 'data/services/clipboard_image_service.dart';
 import 'data/services/paste_ffi_service.dart';
 import 'domain/models/library_models.dart';
+import 'domain/models/sync_models.dart';
 import 'ui/core/theme.dart';
 import 'ui/features/canvas/view_models/canvas_view_model.dart';
 import 'ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'ui/features/library/view_models/library_view_model.dart';
 import 'ui/features/library/views/library_screen.dart';
+import 'ui/features/sync/view_models/sync_view_model.dart';
+import 'ui/features/sync/views/sync_settings_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,8 +47,10 @@ class PasteApp extends StatefulWidget {
 class _PasteAppState extends State<PasteApp> {
   late final LibraryRepository _libraryRepo;
   late final CanvasRepository _canvasRepo;
+  late final SyncRepository _syncRepo;
   late final ClipboardImageService _clipboardService;
   late final LibraryViewModel _libraryVm;
+  late final SyncViewModel _syncVm;
 
   /// Open paper tabs (Zotero 7 document tabs), kept alive in an IndexedStack.
   final List<CanvasViewModel> _openTabs = [];
@@ -56,8 +63,26 @@ class _PasteAppState extends State<PasteApp> {
     super.initState();
     _libraryRepo = LibraryRepository(ffi: widget.ffi);
     _canvasRepo = CanvasRepository(ffi: widget.ffi);
+    _syncRepo = SyncRepository(ffi: widget.ffi);
     _clipboardService = ClipboardImageService();
     _libraryVm = LibraryViewModel(repository: _libraryRepo)..initialize();
+    _syncVm = SyncViewModel(repository: _syncRepo)
+      ..onRemoteChangesPulled = _handleRemoteChangesPulled
+      ..initialize();
+  }
+
+  void _handleRemoteChangesPulled() {
+    unawaited(_libraryVm.reloadSilently());
+    for (final tab in List<CanvasViewModel>.from(_openTabs)) {
+      unawaited(tab.reloadFromSync());
+    }
+  }
+
+  Future<void> _openSyncSettings(BuildContext dialogContext) async {
+    await showDialog<void>(
+      context: dialogContext,
+      builder: (_) => SyncSettingsDialog(viewModel: _syncVm),
+    );
   }
 
   void _openCanvas(LiteratureItem item, {int? initialPage}) {
@@ -108,6 +133,7 @@ class _PasteAppState extends State<PasteApp> {
       tab.dispose();
     }
     _openTabs.clear();
+    _syncVm.dispose();
     _libraryVm.dispose();
     widget.ffi.dispose();
     super.dispose();
@@ -119,45 +145,49 @@ class _PasteAppState extends State<PasteApp> {
       title: 'Paste',
       debugShowCheckedModeBanner: false,
       theme: PasteTheme.light(),
-      home: CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
-            if (_activeTabIndex > 0) {
-              _closeTab(_activeTabIndex - 1);
-            }
+      home: Builder(
+        builder: (innerContext) => CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
+              if (_activeTabIndex > 0) {
+                _closeTab(_activeTabIndex - 1);
+              }
+            },
           },
-        },
-        child: Scaffold(
-          backgroundColor: PasteColors.surface,
-          body: Column(
-            children: [
-              _buildZoteroTabBar(),
-              Expanded(
-                child: IndexedStack(
-                  index: _activeTabIndex,
-                  children: [
-                    LibraryScreen(
-                      viewModel: _libraryVm,
-                      onOpenCanvas: _openCanvas,
-                    ),
-                    for (var i = 0; i < _openTabs.length; i++)
-                      SpatialCanvasScreen(
-                        key: ValueKey(_openTabs[i].item.id),
-                        viewModel: _openTabs[i],
-                        onBackToLibrary: () =>
-                            setState(() => _activeTabIndex = 0),
+          child: Scaffold(
+            backgroundColor: PasteColors.surface,
+            body: Column(
+              children: [
+                _buildZoteroTabBar(innerContext),
+                Expanded(
+                  child: IndexedStack(
+                    index: _activeTabIndex,
+                    children: [
+                      LibraryScreen(
+                        viewModel: _libraryVm,
+                        onOpenCanvas: _openCanvas,
+                        onOpenSyncSettings: () =>
+                            _openSyncSettings(innerContext),
                       ),
-                  ],
+                      for (var i = 0; i < _openTabs.length; i++)
+                        SpatialCanvasScreen(
+                          key: ValueKey(_openTabs[i].item.id),
+                          viewModel: _openTabs[i],
+                          onBackToLibrary: () =>
+                              setState(() => _activeTabIndex = 0),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildZoteroTabBar() {
+  Widget _buildZoteroTabBar(BuildContext innerContext) {
     return Container(
       height: 40,
       decoration: const BoxDecoration(
@@ -198,8 +228,162 @@ class _PasteAppState extends State<PasteApp> {
               },
             ),
           ),
+          // Compact icon-only Cloud Sync trigger (top-right of tab bar)
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: _CloudSyncTabButton(
+              viewModel: _syncVm,
+              onOpenSettings: () => _openSyncSettings(innerContext),
+            ),
+          ),
         ],
       ),
+    );
+  }
+}
+
+class _CloudSyncTabButton extends StatelessWidget {
+  const _CloudSyncTabButton({
+    required this.viewModel,
+    required this.onOpenSettings,
+  });
+
+  final SyncViewModel viewModel;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (context, _) {
+        final st = viewModel.status;
+        final configured = st?.isConfigured ?? false;
+        final syncing = st?.isSyncing ?? false;
+        final hasError =
+            (st?.lastError != null && st!.lastError!.isNotEmpty) ||
+            (viewModel.uiError != null && viewModel.uiError!.isNotEmpty);
+
+        final Widget iconWidget;
+        if (syncing) {
+          iconWidget = const SizedBox(
+            width: 15,
+            height: 15,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.9,
+              color: PasteColors.accent,
+            ),
+          );
+        } else if (hasError) {
+          iconWidget = const Icon(
+            Icons.cloud_sync_outlined,
+            size: 18,
+            color: PasteColors.crimson,
+          );
+        } else if (configured) {
+          iconWidget = const Icon(
+            Icons.cloud_done_outlined,
+            size: 18,
+            color: PasteColors.emerald,
+          );
+        } else {
+          iconWidget = const Icon(
+            Icons.cloud_off_outlined,
+            size: 18,
+            color: PasteColors.inkMuted,
+          );
+        }
+
+        if (!configured) {
+          return Tooltip(
+            message: '云端同步（未配置）',
+            child: SizedBox(
+              width: 32,
+              height: 32,
+              child: IconButton(
+                padding: EdgeInsets.zero,
+                visualDensity: VisualDensity.compact,
+                icon: iconWidget,
+                onPressed: onOpenSettings,
+              ),
+            ),
+          );
+        }
+
+        final modeLabel = st!.config.mode == SyncMode.googleDrive
+            ? (st.gdriveEmail ?? 'Google Drive')
+            : '本地云盘目录';
+
+        return PopupMenuButton<String>(
+          tooltip: '云端同步 · ${viewModel.formatLastSyncSummary()}',
+          offset: const Offset(0, 34),
+          onSelected: (v) {
+            if (v == 'sync_now') viewModel.triggerSync();
+            if (v == 'settings') onOpenSettings();
+          },
+          itemBuilder: (_) => [
+            PopupMenuItem<String>(
+              enabled: false,
+              height: 44,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    modeLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: PasteColors.ink,
+                    ),
+                  ),
+                  Text(
+                    viewModel.formatLastSyncSummary(),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: hasError
+                          ? PasteColors.crimson
+                          : PasteColors.inkMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const PopupMenuDivider(height: 6),
+            PopupMenuItem<String>(
+              value: 'sync_now',
+              enabled: !syncing,
+              height: 34,
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.sync_rounded, size: 16, color: PasteColors.ink),
+                  SizedBox(width: 8),
+                  Text('立即同步', style: TextStyle(fontSize: 13)),
+                ],
+              ),
+            ),
+            const PopupMenuItem<String>(
+              value: 'settings',
+              height: 34,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.tune_rounded, size: 16, color: PasteColors.ink),
+                  SizedBox(width: 8),
+                  Text('云同步设置…', style: TextStyle(fontSize: 13)),
+                ],
+              ),
+            ),
+          ],
+          child: SizedBox(
+            width: 32,
+            height: 32,
+            child: Center(child: iconWidget),
+          ),
+        );
+      },
     );
   }
 }

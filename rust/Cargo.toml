@@ -6,6 +6,7 @@ members = [
     "crates/paste_store",
     "crates/paste_typst",
     "crates/paste_importer",
+    "crates/paste_sync",
     "crates/paste_ffi",
 ]
 

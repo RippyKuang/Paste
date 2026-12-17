@@ -2,7 +2,7 @@ use crate::{BlobStore, IndexDb};
 use anyhow::{Context, Result, anyhow};
 use lru::LruCache;
 use parking_lot::Mutex;
-use paste_crdt::{CanvasCrdt, CatalogCrdt};
+use paste_crdt::{CanvasCrdt, CatalogCrdt, VersionVector};
 use paste_model::{
     CanvasState, Collection, CollectionTreeNode, DocLink, FilterQuery, Highlight, ImageBlock, Item,
     NoteBlock, ReadingStatus, SearchHit, SheetConfig, SmartFilter, SpatialAnchor, Stroke,
@@ -538,6 +538,45 @@ impl PasteVault {
 
     // ---- CRDT Sync Envelope Primitives (Phase 2 Google Drive Ready) ----
 
+    pub fn with_index<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&IndexDb) -> Result<R>,
+    {
+        let idx = self.index.lock();
+        f(&idx)
+    }
+
+    pub fn manifest_bytes(&self) -> Result<Vec<u8>> {
+        let p = self.root.join("manifest.json");
+        Ok(fs::read(p)?)
+    }
+
+    pub fn catalog_vv_bytes(&self) -> Vec<u8> {
+        self.catalog.lock().version_vector().encode()
+    }
+
+    /// Export strictly new catalog operations authored since `pushed_vv_bytes`,
+    /// or `None` when `pushed_vv` already covers the current catalog version vector.
+    pub fn export_catalog_delta_since(&self, pushed_vv_bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        let pushed_vv = if pushed_vv_bytes.is_empty() {
+            VersionVector::new()
+        } else {
+            VersionVector::decode(pushed_vv_bytes)
+                .map_err(|e| anyhow!("invalid catalog pushed_vv: {e}"))?
+        };
+        let catalog = self.catalog.lock();
+        let cur_vv = catalog.version_vector();
+        if pushed_vv.includes_vv(&cur_vv) {
+            return Ok(None);
+        }
+        let delta = catalog.export_updates_since(&pushed_vv)?;
+        if delta.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
+    }
+
     pub fn export_catalog_snapshot(&self) -> Result<Vec<u8>> {
         self.catalog.lock().export_snapshot()
     }
@@ -547,6 +586,54 @@ impl PasteVault {
         catalog.import_bytes(bytes)?;
         self.persist_and_project_catalog(&catalog)?;
         Ok(())
+    }
+
+    pub fn list_local_canvas_ids(&self) -> Result<Vec<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        let dir = self.root.join("crdt").join("canvases");
+        if dir.is_dir() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("loro") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.starts_with('.') {
+                            ids.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    pub fn canvas_vv_bytes(&self, item_id: &str) -> Result<Vec<u8>> {
+        self.with_canvas(item_id, false, |c| Ok(c.version_vector().encode()))
+    }
+
+    pub fn export_canvas_delta_since(
+        &self,
+        item_id: &str,
+        pushed_vv_bytes: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let pushed_vv = if pushed_vv_bytes.is_empty() {
+            VersionVector::new()
+        } else {
+            VersionVector::decode(pushed_vv_bytes)
+                .map_err(|e| anyhow!("invalid canvas pushed_vv: {e}"))?
+        };
+        self.with_canvas(item_id, false, |c| {
+            let cur_vv = c.version_vector();
+            if pushed_vv.includes_vv(&cur_vv) {
+                return Ok(None);
+            }
+            let delta = c.export_updates_since(&pushed_vv)?;
+            if delta.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(delta))
+            }
+        })
     }
 
     pub fn export_canvas_snapshot(&self, item_id: &str) -> Result<Vec<u8>> {
@@ -560,6 +647,103 @@ impl PasteVault {
         })?;
         self.index.lock().reindex_item_notes(item_id, &notes)?;
         Ok(())
+    }
+
+    /// List immutable local blob files as `(kind, filename, full_path)` tuples.
+    pub fn list_local_blobs(&self) -> Result<Vec<(String, String, PathBuf)>> {
+        let mut out = Vec::new();
+        for kind in ["pdf", "img"] {
+            let dir = self.root.join("blobs").join(kind);
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    out.push((kind.to_string(), name.to_string(), path));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build open-format human-readable exports (`exports/library.bib` +
+    /// `exports/notes/<citekey>/notes.typ` + `metadata.json`), writing them locally
+    /// and returning `(rel_path, bytes)` entries ready for cloud upload.
+    pub fn generate_open_exports_bundle(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut bundle = Vec::new();
+        let bib = self.build_bibtex_string()?;
+        let bib_path = self.root.join("exports").join("library.bib");
+        write_file_atomic(&bib_path, bib.as_bytes())?;
+        bundle.push(("exports/library.bib".to_string(), bib.into_bytes()));
+
+        let items = self.list_all_items()?;
+        for item in items {
+            if item.deleted {
+                continue;
+            }
+            if !self.canvas_file(&item.id).exists() {
+                continue;
+            }
+            let Ok(canvas) = self.get_canvas(&item.id) else {
+                continue;
+            };
+            if canvas.notes.is_empty() {
+                continue;
+            }
+            let raw_key = if item.citekey.trim().is_empty() {
+                item.generate_citekey()
+            } else {
+                item.citekey.clone()
+            };
+            let safe_key: String = raw_key
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let safe_key = if safe_key.is_empty() {
+                item.id.clone()
+            } else {
+                safe_key
+            };
+
+            let mut notes_doc = String::new();
+            notes_doc.push_str(&format!("// Paste Open Export — {}\n", item.title));
+            if !canvas.preamble.trim().is_empty() {
+                notes_doc.push_str(canvas.preamble.trim());
+                notes_doc.push_str("\n\n");
+            }
+            for (idx, note) in canvas.notes.iter().enumerate() {
+                notes_doc.push_str(&format!(
+                    "// --- Note #{} (Page {}, {:?}) ---\n",
+                    idx + 1,
+                    note.anchor.page_index + 1,
+                    note.format
+                ));
+                notes_doc.push_str(&note.content);
+                notes_doc.push_str("\n\n");
+            }
+
+            let meta_bytes = serde_json::to_vec_pretty(&item)?;
+            let notes_dir = self.root.join("exports").join("notes").join(&safe_key);
+            fs::create_dir_all(&notes_dir)?;
+            write_file_atomic(&notes_dir.join("notes.typ"), notes_doc.as_bytes())?;
+            write_file_atomic(&notes_dir.join("metadata.json"), &meta_bytes)?;
+
+            bundle.push((
+                format!("exports/notes/{safe_key}/notes.typ"),
+                notes_doc.into_bytes(),
+            ));
+            bundle.push((format!("exports/notes/{safe_key}/metadata.json"), meta_bytes));
+        }
+
+        Ok(bundle)
     }
 
     // ---- Open-Format Readable Bibliography & Notes Export ----

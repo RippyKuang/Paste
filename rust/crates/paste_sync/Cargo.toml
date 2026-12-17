@@ -1,0 +1,21 @@
+[package]
+name = "paste_sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+paste_model = { path = "../paste_model" }
+paste_crdt = { path = "../paste_crdt" }
+paste_store = { path = "../paste_store" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile.workspace = true

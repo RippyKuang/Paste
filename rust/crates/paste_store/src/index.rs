@@ -144,6 +144,29 @@ impl IndexDb {
                 text_content,
                 tokenize='trigram'
             );
+
+            -- Local-only multi-device sync watermarks & remote caches (never synced remotely)
+            CREATE TABLE IF NOT EXISTS sync_doc_state (
+                doc_key TEXT PRIMARY KEY,
+                pushed_vv BLOB NOT NULL,
+                next_seq INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_seen_files (
+                rel_path TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_drive_folders (
+                rel_dir TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -672,6 +695,128 @@ impl IndexDb {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         Ok(hits)
+    }
+
+    // ---- Local-Only Sync Watermark & Remote Cache Tables ----
+
+    pub fn get_sync_doc_state(&self, doc_key: &str) -> Result<(Vec<u8>, u64)> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pushed_vv, next_seq FROM sync_doc_state WHERE doc_key = ?1")?;
+        let mut rows = stmt.query([doc_key])?;
+        if let Some(r) = rows.next()? {
+            let vv: Vec<u8> = r.get(0)?;
+            let next_seq: i64 = r.get(1)?;
+            Ok((vv, next_seq.max(1) as u64))
+        } else {
+            Ok((Vec::new(), 1))
+        }
+    }
+
+    pub fn set_sync_doc_state(
+        &self,
+        doc_key: &str,
+        pushed_vv: &[u8],
+        next_seq: u64,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sync_doc_state (doc_key, pushed_vv, next_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(doc_key) DO UPDATE SET
+               pushed_vv = excluded.pushed_vv,
+               next_seq = excluded.next_seq,
+               updated_at = excluded.updated_at",
+            params![doc_key, pushed_vv, next_seq as i64, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_seen_remote_file(&self, rel_path: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM sync_seen_files WHERE rel_path = ?1 LIMIT 1")?;
+        Ok(stmt.query([rel_path])?.next()?.is_some())
+    }
+
+    pub fn mark_seen_remote_file(&self, rel_path: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_seen_files (rel_path, applied_at) VALUES (?1, ?2)",
+            params![rel_path, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn unmark_seen_remote_file(&self, rel_path: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM sync_seen_files WHERE rel_path = ?1",
+            params![rel_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sync_kv(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM sync_kv WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(r.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_sync_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_kv (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sync_kv(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM sync_kv WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn get_drive_folder_id(&self, rel_dir: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT folder_id FROM sync_drive_folders WHERE rel_dir = ?1")?;
+        let mut rows = stmt.query([rel_dir])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(r.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_drive_folder_id(&self, rel_dir: &str, folder_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_drive_folders (rel_dir, folder_id) VALUES (?1, ?2)",
+            params![rel_dir, folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_drive_folder_id(&self, rel_dir: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM sync_drive_folders WHERE rel_dir = ?1",
+            params![rel_dir],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_sync_state(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM sync_doc_state;
+             DELETE FROM sync_seen_files;
+             DELETE FROM sync_drive_folders;
+             DELETE FROM sync_kv WHERE key = 'drive_start_page_token';",
+        )?;
+        Ok(())
     }
 }
 

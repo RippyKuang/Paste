@@ -2768,6 +2768,7 @@ dependencies = [
  "paste_importer",
  "paste_model",
  "paste_store",
+ "paste_sync",
  "paste_typst",
  "serde",
  "serde_json",
@@ -2822,6 +2823,25 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "paste_sync"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "hex",
+ "parking_lot",
+ "paste_crdt",
+ "paste_model",
+ "paste_store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "uuid",
 ]
 

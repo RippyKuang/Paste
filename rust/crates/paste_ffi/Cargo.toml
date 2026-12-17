@@ -12,6 +12,7 @@ paste_crdt = { path = "../paste_crdt" }
 paste_store = { path = "../paste_store" }
 paste_typst = { path = "../paste_typst" }
 paste_importer = { path = "../paste_importer" }
+paste_sync = { path = "../paste_sync" }
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true

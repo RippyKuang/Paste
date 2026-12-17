@@ -286,6 +286,58 @@ class CanvasViewModel extends ChangeNotifier {
     _layout = DocumentLayout.compute(_pageMetrics, _canvas.sheetConfig);
   }
 
+  /// Reload merged CRDT strokes, highlights, notes, images & sheet config after
+  /// a background cloud sync without disturbing current zoom, pan or active ink stroke.
+  Future<void> reloadFromSync() async {
+    if (_disposed) return;
+    try {
+      final latest = await _repo.loadCanvas(item.id);
+      if (_disposed) return;
+
+      final liveNoteIds = latest.notes.map((n) => n.id).toSet();
+      for (final staleId
+          in _noteRenders.keys.where((id) => !liveNoteIds.contains(id)).toList()) {
+        final oldR = _noteRenders.remove(staleId);
+        final oldValid = _lastValidNoteImages.remove(staleId);
+        if (oldR?.image != null) oldR!.image!.dispose();
+        if (oldValid != null && oldValid != oldR?.image) oldValid.dispose();
+      }
+      if (_selectedNoteId != null && !liveNoteIds.contains(_selectedNoteId)) {
+        _selectedNoteId = null;
+      }
+      if (_editingNoteId != null && !liveNoteIds.contains(_editingNoteId)) {
+        _editingNoteId = null;
+      }
+
+      _canvas = latest;
+      if (_pdfDoc == null && pdfPath != null && File(pdfPath!).existsSync()) {
+        try {
+          _pdfDoc = await PdfDocument.openFile(pdfPath!);
+          _pageMetrics = [
+            for (var i = 0; i < _pdfDoc!.pages.length; i++)
+              PdfPageMetrics(
+                pageIndex: i,
+                widthPt: _pdfDoc!.pages[i].width,
+                heightPt: _pdfDoc!.pages[i].height,
+              ),
+          ];
+          ensureVisiblePagesRendered(_lastViewportSize);
+        } catch (_) {}
+      }
+
+      _recomputeLayout();
+      _imagePaths.removeWhere((_, v) => v.isEmpty);
+      notifyListeners();
+
+      for (final img in _canvas.images) {
+        unawaited(_ensureImageDecoded(img));
+      }
+      unawaited(renderAllNotes());
+    } catch (e) {
+      debugPrint('Canvas reload after sync failed: $e');
+    }
+  }
+
   void requestJumpToPage(int pageIndex) {
     if (_layout.pages.isEmpty) {
       _pendingJumpPage = pageIndex;

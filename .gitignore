@@ -26,6 +26,8 @@ app/android/app/release/
 .env
 credentials.json
 token.json
+sync_auth.json
+sync_config.json
 
 # OS / Editor
 .DS_Store

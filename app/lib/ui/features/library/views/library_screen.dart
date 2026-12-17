@@ -16,10 +16,12 @@ class LibraryScreen extends StatefulWidget {
     super.key,
     required this.viewModel,
     required this.onOpenCanvas,
+    this.onOpenSyncSettings,
   });
 
   final LibraryViewModel viewModel;
   final void Function(LiteratureItem item, {int? initialPage}) onOpenCanvas;
+  final VoidCallback? onOpenSyncSettings;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -449,6 +451,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   if (v == 'zotero_sync') vm.syncZotero();
                   if (v == 'zotero') _pickAndImportZotero();
                   if (v == 'bib_out') _showExportBibtexDialog();
+                  if (v == 'cloud_sync') widget.onOpenSyncSettings?.call();
                   if (v == 'demo') _loadDemoAndOpen();
                 },
                 itemBuilder: (_) => [
@@ -502,6 +505,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       label: '导出整库 BibTeX…',
                     ),
                   ),
+                  if (widget.onOpenSyncSettings != null) ...[
+                    const PopupMenuDivider(height: 8),
+                    const PopupMenuItem(
+                      value: 'cloud_sync',
+                      height: 36,
+                      child: _MenuRow(
+                        icon: Icons.cloud_sync_outlined,
+                        label: '云同步设置…',
+                      ),
+                    ),
+                  ],
                   const PopupMenuDivider(height: 8),
                   const PopupMenuItem(
                     value: 'demo',

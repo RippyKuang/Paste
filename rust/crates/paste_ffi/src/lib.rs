@@ -9,23 +9,27 @@ use paste_model::{
     SmartFilter, SpatialAnchor, Stroke, StrokeTransform, Tag, new_id,
 };
 use paste_store::PasteVault;
+use paste_sync::{SyncConfig, SyncCoordinator};
 use paste_typst::{RenderMeta, RenderRequest, TypstEngine};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 use std::slice;
+use std::sync::Arc;
 
 pub struct PasteEngine {
-    vault: PasteVault,
+    vault: Arc<PasteVault>,
+    sync: SyncCoordinator,
     typst: TypstEngine,
 }
 
 impl PasteEngine {
     pub fn open(vault_path: &str) -> Result<Self> {
         let root = PathBuf::from(vault_path);
-        let vault = PasteVault::open(&root)?;
+        let vault = Arc::new(PasteVault::open(&root)?);
+        let sync = SyncCoordinator::new(vault.clone());
         let typst = TypstEngine::new(Some(root));
-        Ok(Self { vault, typst })
+        Ok(Self { vault, sync, typst })
     }
 
     pub fn invoke(&self, method: &str, args: Value) -> Result<Value> {
@@ -420,7 +424,48 @@ impl PasteEngine {
                 Ok(json!(true))
             }
 
-            // ---- CRDT Sync Helpers (Phase 2 ready) ----
+            // ---- Multi-Device Cloud Sync (Google Drive / LocalDir) ----
+            "sync_get_status" => Ok(serde_json::to_value(self.sync.get_status()?)?),
+            "sync_save_config" => {
+                let raw = args.get("config").cloned().unwrap_or(args);
+                let cfg: SyncConfig = serde_json::from_value(raw)?;
+                Ok(serde_json::to_value(self.sync.save_config(cfg)?)?)
+            }
+            "sync_start_gdrive_oauth" => {
+                let client_id = req_str(&args, "clientId")?.to_string();
+                let client_secret = args
+                    .get("clientSecret")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let root_folder = args
+                    .get("rootFolder")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let (auth_url, redirect_uri) =
+                    self.sync
+                        .start_gdrive_oauth(client_id, client_secret, root_folder)?;
+                Ok(json!({
+                    "authUrl": auth_url,
+                    "redirectUri": redirect_uri,
+                }))
+            }
+            "sync_complete_gdrive_code" => {
+                let code = req_str(&args, "code")?;
+                Ok(serde_json::to_value(
+                    self.sync.complete_gdrive_oauth_code(code)?,
+                )?)
+            }
+            "sync_disconnect_gdrive" => Ok(serde_json::to_value(self.sync.disconnect_gdrive()?)?),
+            "sync_trigger" => Ok(json!({
+                "started": self.sync.trigger_sync_background(),
+            })),
+            "sync_run_blocking" => Ok(serde_json::to_value(self.sync.run_sync_blocking()?)?),
+            "sync_fetch_item" => {
+                let item_id = req_str(&args, "itemId")?;
+                Ok(serde_json::to_value(self.sync.fetch_item(item_id)?)?)
+            }
+
+            // ---- CRDT Sync Helpers ----
             "export_catalog_snapshot_b64" => {
                 let bytes = self.vault.export_catalog_snapshot()?;
                 Ok(json!({ "bytesB64": base64::engine::general_purpose::STANDARD.encode(bytes) }))
