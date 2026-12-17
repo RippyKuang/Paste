@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -126,7 +127,9 @@ class LibraryViewModel extends ChangeNotifier {
     }
     if (!_didInitialZoteroCheck) {
       _didInitialZoteroCheck = true;
-      unawaited(_autoDetectAndSyncZotero());
+      if (!Platform.isAndroid && !Platform.isIOS) {
+        unawaited(_autoDetectAndSyncZotero());
+      }
     }
   }
 

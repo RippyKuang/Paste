@@ -20,6 +20,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
   late bool _autoSync;
   late int _intervalSec;
   late bool _exportOpenMirror;
+  late BlobCachePolicy _cachePolicy;
   String? _localDirPath;
 
   late final TextEditingController _clientIdCtrl;
@@ -42,6 +43,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
     _autoSync = cfg.autoSync;
     _intervalSec = cfg.autoSyncIntervalSec;
     _exportOpenMirror = cfg.exportOpenMirror;
+    _cachePolicy = cfg.blobCachePolicy;
     _localDirPath = cfg.localDirPath;
 
     _clientIdCtrl = TextEditingController(text: cfg.gdriveClientId ?? '');
@@ -93,6 +95,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
       autoSync: _autoSync,
       autoSyncIntervalSec: _intervalSec,
       exportOpenMirror: _exportOpenMirror,
+      blobCachePolicy: _cachePolicy,
     );
   }
 
@@ -199,8 +202,8 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
           ),
         ],
       ),
-      content: SizedBox(
-        width: 520,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -345,6 +348,60 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
                     Switch(
                       value: _exportOpenMirror,
                       onChanged: (v) => setState(() => _exportOpenMirror = v),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '离线 PDF 缓存策略',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: PasteColors.ink,
+                            ),
+                          ),
+                          Text(
+                            '桌面推荐全量缓存，平板推荐精读/星标固定，手机推荐按需拉取',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: PasteColors.inkMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    DropdownButton<BlobCachePolicy>(
+                      value: _cachePolicy,
+                      isDense: true,
+                      underline: const SizedBox.shrink(),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: PasteColors.ink,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: BlobCachePolicy.full,
+                          child: Text('全量离线'),
+                        ),
+                        DropdownMenuItem(
+                          value: BlobCachePolicy.pinnedAndActive,
+                          child: Text('精读与星标'),
+                        ),
+                        DropdownMenuItem(
+                          value: BlobCachePolicy.onDemand,
+                          child: Text('按需拉取'),
+                        ),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) setState(() => _cachePolicy = v);
+                      },
                     ),
                   ],
                 ),

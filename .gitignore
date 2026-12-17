@@ -14,10 +14,12 @@ app/linux/flutter/ephemeral/
 app/macos/Flutter/ephemeral/
 app/windows/flutter/ephemeral/
 app/android/.gradle/
+app/android/build/
 app/android/local.properties
 app/android/app/debug/
 app/android/app/profile/
 app/android/app/release/
+app/android/app/src/main/jniLibs/
 
 # Local vaults, test fixtures & secrets
 *.db

@@ -11,10 +11,12 @@ import 'package:pdfrx/pdfrx.dart';
 import 'data/repositories/canvas_repository.dart';
 import 'data/repositories/library_repository.dart';
 import 'data/repositories/sync_repository.dart';
+import 'data/services/android_platform_service.dart';
 import 'data/services/clipboard_image_service.dart';
 import 'data/services/paste_ffi_service.dart';
 import 'domain/models/library_models.dart';
 import 'domain/models/sync_models.dart';
+import 'ui/core/responsive.dart';
 import 'ui/core/theme.dart';
 import 'ui/features/canvas/view_models/canvas_view_model.dart';
 import 'ui/features/canvas/views/spatial_canvas_screen.dart';
@@ -85,6 +87,13 @@ class _PasteAppState extends State<PasteApp> {
     );
   }
 
+  Future<String?> _fetchPdfOnDemand(String itemId, String? pdfSha256) async {
+    if (!_syncVm.isConfigured) return null;
+    await _syncRepo.fetchItemOnDemand(itemId);
+    final refreshed = await _libraryRepo.getItem(itemId);
+    return _libraryRepo.resolvePdfPath(refreshed?.pdfSha256 ?? pdfSha256);
+  }
+
   void _openCanvas(LiteratureItem item, {int? initialPage}) {
     final existingIdx = _openTabs.indexWhere((t) => t.item.id == item.id);
     if (existingIdx >= 0) {
@@ -104,6 +113,7 @@ class _PasteAppState extends State<PasteApp> {
       repository: _canvasRepo,
       clipboardService: _clipboardService,
       initialPage: initialPage,
+      onDemandFetchPdf: (id) => _fetchPdfOnDemand(id, item.pdfSha256),
     );
     setState(() {
       _openTabs.add(vm);
@@ -139,6 +149,15 @@ class _PasteAppState extends State<PasteApp> {
     super.dispose();
   }
 
+  void _switchToLibraryTab() {
+    if (Platform.isAndroid) {
+      unawaited(
+        AndroidPlatformService.instance.configureStylusOverlay(enabled: false),
+      );
+    }
+    setState(() => _activeTabIndex = 0);
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -146,40 +165,62 @@ class _PasteAppState extends State<PasteApp> {
       debugShowCheckedModeBanner: false,
       theme: PasteTheme.light(),
       home: Builder(
-        builder: (innerContext) => CallbackShortcuts(
-          bindings: {
-            const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
-              if (_activeTabIndex > 0) {
-                _closeTab(_activeTabIndex - 1);
-              }
-            },
+        builder: (innerContext) => PopScope(
+          canPop: _activeTabIndex == 0,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _activeTabIndex > 0) {
+              _switchToLibraryTab();
+            }
           },
-          child: Scaffold(
-            backgroundColor: PasteColors.surface,
-            body: Column(
-              children: [
-                _buildZoteroTabBar(innerContext),
-                Expanded(
-                  child: IndexedStack(
-                    index: _activeTabIndex,
+          child: CallbackShortcuts(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.keyW, control: true):
+                  () {
+                    if (_activeTabIndex > 0) {
+                      _closeTab(_activeTabIndex - 1);
+                    }
+                  },
+            },
+            child: Scaffold(
+              backgroundColor: PasteColors.surface,
+              body: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isCompact =
+                      constraints.maxWidth < PasteBreakpoints.compactMax;
+                  return Column(
                     children: [
-                      LibraryScreen(
-                        viewModel: _libraryVm,
-                        onOpenCanvas: _openCanvas,
-                        onOpenSyncSettings: () =>
-                            _openSyncSettings(innerContext),
-                      ),
-                      for (var i = 0; i < _openTabs.length; i++)
-                        SpatialCanvasScreen(
-                          key: ValueKey(_openTabs[i].item.id),
-                          viewModel: _openTabs[i],
-                          onBackToLibrary: () =>
-                              setState(() => _activeTabIndex = 0),
+                      if (!isCompact) _buildZoteroTabBar(innerContext),
+                      Expanded(
+                        child: IndexedStack(
+                          index: _activeTabIndex,
+                          children: [
+                            LibraryScreen(
+                              viewModel: _libraryVm,
+                              onOpenCanvas: _openCanvas,
+                              onOpenSyncSettings: () =>
+                                  _openSyncSettings(innerContext),
+                              mobileSyncAction: isCompact
+                                  ? _CloudSyncTabButton(
+                                      viewModel: _syncVm,
+                                      onOpenSettings: () =>
+                                          _openSyncSettings(innerContext),
+                                    )
+                                  : null,
+                            ),
+                            for (var i = 0; i < _openTabs.length; i++)
+                              SpatialCanvasScreen(
+                                key: ValueKey(_openTabs[i].item.id),
+                                viewModel: _openTabs[i],
+                                isActiveTab: _activeTabIndex == i + 1,
+                                onBackToLibrary: _switchToLibraryTab,
+                              ),
+                          ],
                         ),
+                      ),
                     ],
-                  ),
-                ),
-              ],
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -189,54 +230,59 @@ class _PasteAppState extends State<PasteApp> {
 
   Widget _buildZoteroTabBar(BuildContext innerContext) {
     return Container(
-      height: 40,
       decoration: const BoxDecoration(
         color: PasteColors.tabBarBg,
         border: Border(bottom: BorderSide(color: PasteColors.border)),
       ),
-      child: Row(
-        children: [
-          // Pinned Library Tab
-          _ZoteroTopTab(
-            icon: Icons.library_books_outlined,
-            iconColor: PasteColors.accent,
-            label: '我的文库',
-            active: _activeTabIndex == 0,
-            onTap: () => setState(() => _activeTabIndex = 0),
+      child: SafeArea(
+        bottom: false,
+        child: SizedBox(
+          height: 40,
+          child: Row(
+            children: [
+              // Pinned Library Tab
+              _ZoteroTopTab(
+                icon: Icons.library_books_outlined,
+                iconColor: PasteColors.accent,
+                label: '我的文库',
+                active: _activeTabIndex == 0,
+                onTap: _switchToLibraryTab,
+              ),
+              // Scrollable Opened Paper Tabs
+              Expanded(
+                child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _openTabs.length,
+                  itemBuilder: (context, idx) {
+                    final tab = _openTabs[idx];
+                    final uiIdx = idx + 1;
+                    return _ZoteroTopTab(
+                      icon: tab.item.pdfSha256 != null
+                          ? Icons.picture_as_pdf_rounded
+                          : Icons.description_outlined,
+                      iconColor: tab.item.pdfSha256 != null
+                          ? PasteColors.pdfRed
+                          : PasteColors.inkMuted,
+                      label: tab.item.title,
+                      maxWidth: 260,
+                      active: _activeTabIndex == uiIdx,
+                      onTap: () => setState(() => _activeTabIndex = uiIdx),
+                      onClose: () => _closeTab(idx),
+                    );
+                  },
+                ),
+              ),
+              // Compact icon-only Cloud Sync trigger (top-right of tab bar)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: _CloudSyncTabButton(
+                  viewModel: _syncVm,
+                  onOpenSettings: () => _openSyncSettings(innerContext),
+                ),
+              ),
+            ],
           ),
-          // Scrollable Opened Paper Tabs
-          Expanded(
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              itemCount: _openTabs.length,
-              itemBuilder: (context, idx) {
-                final tab = _openTabs[idx];
-                final uiIdx = idx + 1;
-                return _ZoteroTopTab(
-                  icon: tab.item.pdfSha256 != null
-                      ? Icons.picture_as_pdf_rounded
-                      : Icons.description_outlined,
-                  iconColor: tab.item.pdfSha256 != null
-                      ? PasteColors.pdfRed
-                      : PasteColors.inkMuted,
-                  label: tab.item.title,
-                  maxWidth: 260,
-                  active: _activeTabIndex == uiIdx,
-                  onTap: () => setState(() => _activeTabIndex = uiIdx),
-                  onClose: () => _closeTab(idx),
-                );
-              },
-            ),
-          ),
-          // Compact icon-only Cloud Sync trigger (top-right of tab bar)
-          Padding(
-            padding: const EdgeInsets.only(right: 6),
-            child: _CloudSyncTabButton(
-              viewModel: _syncVm,
-              onOpenSettings: () => _openSyncSettings(innerContext),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

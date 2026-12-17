@@ -3,8 +3,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../domain/models/library_models.dart';
+import '../../../core/responsive.dart';
 import '../../../core/theme.dart';
 import '../view_models/library_view_model.dart';
+import '../widgets/mobile_library_view.dart';
 
 /// Authentic Zotero 7 style 3-pane desktop library workbench:
 /// - Resizable Left Pane: `我的文库` hierarchical tree + bottom resizable Tag Selector
@@ -17,11 +19,13 @@ class LibraryScreen extends StatefulWidget {
     required this.viewModel,
     required this.onOpenCanvas,
     this.onOpenSyncSettings,
+    this.mobileSyncAction,
   });
 
   final LibraryViewModel viewModel;
   final void Function(LiteratureItem item, {int? initialPage}) onOpenCanvas;
   final VoidCallback? onOpenSyncSettings;
+  final Widget? mobileSyncAction;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -79,75 +83,66 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: vm,
-      builder: (context, _) {
-        final width = MediaQuery.sizeOf(context).width;
-        final isCompact = width < 820;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final winClass = PasteBreakpoints.ofWidth(width);
 
-        if (isCompact) {
-          return Scaffold(
-            backgroundColor: PasteColors.surface,
-            appBar: AppBar(
-              toolbarHeight: 40,
-              backgroundColor: PasteColors.toolbarBg,
-              title: const Text('我的文库', style: TextStyle(fontSize: 14)),
-              actions: [
-                IconButton(
-                  tooltip: '导入 PDF',
-                  icon: const Icon(Icons.note_add_outlined, size: 19),
-                  onPressed: _pickAndImportPdf,
-                ),
-                IconButton(
-                  tooltip: '通过标识符添加 (DOI / arXiv)',
-                  icon: const Icon(Icons.auto_fix_high_outlined, size: 19),
-                  onPressed: _showAddByIdentifierDialog,
-                ),
-              ],
-            ),
-            drawer: Drawer(
-              backgroundColor: PasteColors.sidebar,
-              child: SafeArea(child: _buildLeftPane()),
-            ),
-            body: _buildCenterPane(showVenueCol: false),
-          );
-        }
+        return ListenableBuilder(
+          listenable: vm,
+          builder: (context, _) {
+            // Compact Phone / Narrow Split-Screen: card-based Mobile Library
+            if (winClass == PasteWindowClass.compact) {
+              return MobileLibraryView(
+                vm: vm,
+                searchController: _searchCtrl,
+                drawerContent: _buildLeftPane(),
+                onOpenCanvas: widget.onOpenCanvas,
+                onImportPdf: _pickAndImportPdf,
+                onAddByIdentifier: _showAddByIdentifierDialog,
+                onCreateBlank: vm.createBlankItem,
+                onImportBibtex: _showImportBibtexDialog,
+                onLoadDemo: _loadDemoAndOpen,
+                onAttachPdf: _pickAndAttachPdf,
+                syncAction: widget.mobileSyncAction,
+                onOpenSyncSettings: widget.onOpenSyncSettings,
+              );
+            }
 
-        final showVenueCol = width -
-                _leftPaneWidth -
-                (vm.showInspector ? _rightPaneWidth : 0) >
-            740;
-
-        return ColoredBox(
-          color: PasteColors.surface,
-          child: Row(
-            children: [
-              // Left Pane (Collections Tree + Bottom Tag Selector)
-              SizedBox(
-                width: _leftPaneWidth,
-                child: ColoredBox(
-                  color: PasteColors.sidebar,
-                  child: _buildLeftPane(),
+            // Medium Tablet Portrait / Foldable: collapsible Collection Drawer + Table + End Inspector Drawer
+            if (winClass == PasteWindowClass.medium) {
+              return Scaffold(
+                backgroundColor: PasteColors.surface,
+                appBar: AppBar(
+                  toolbarHeight: 44,
+                  backgroundColor: PasteColors.toolbarBg,
+                  surfaceTintColor: Colors.transparent,
+                  elevation: 0,
+                  bottom: const PreferredSize(
+                    preferredSize: Size.fromHeight(1),
+                    child: Divider(height: 1, color: PasteColors.border),
+                  ),
+                  title: const Text('我的文库', style: TextStyle(fontSize: 15)),
+                  actions: [
+                    if (vm.selectedItem != null)
+                      Builder(
+                        builder: (ctx) => IconButton(
+                          tooltip: '条目详情与标签',
+                          icon: const Icon(Icons.info_outline_rounded, size: 20),
+                          onPressed: () => Scaffold.of(ctx).openEndDrawer(),
+                        ),
+                      ),
+                  ],
                 ),
-              ),
-              _VerticalSplitter(
-                onDrag: (dx) => setState(() {
-                  _leftPaneWidth = (_leftPaneWidth + dx).clamp(190.0, 420.0);
-                }),
-              ),
-              // Center Pane (Zotero Toolbar + High-Density Zebra Table)
-              Expanded(child: _buildCenterPane(showVenueCol: showVenueCol)),
-              // Collapsible Right Zotero Item Pane
-              if (vm.showInspector) ...[
-                _VerticalSplitter(
-                  onDrag: (dx) => setState(() {
-                    _rightPaneWidth = (_rightPaneWidth - dx).clamp(270.0, 500.0);
-                  }),
+                drawer: Drawer(
+                  width: 280,
+                  backgroundColor: PasteColors.sidebar,
+                  child: SafeArea(child: _buildLeftPane()),
                 ),
-                SizedBox(
-                  width: _rightPaneWidth,
-                  child: ColoredBox(
-                    color: PasteColors.sidebar,
+                endDrawer: Drawer(
+                  width: 340,
+                  backgroundColor: PasteColors.sidebar,
+                  child: SafeArea(
                     child: _ZoteroItemInspector(
                       vm: vm,
                       onOpenCanvas: widget.onOpenCanvas,
@@ -155,9 +150,59 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     ),
                   ),
                 ),
-              ],
-            ],
-          ),
+                body: _buildCenterPane(showVenueCol: false),
+              );
+            }
+
+            // Expanded Desktop & Wide Landscape Tablet: Authentic Zotero 7 3-Pane Workbench
+            final showVenueCol = width -
+                    _leftPaneWidth -
+                    (vm.showInspector ? _rightPaneWidth : 0) >
+                740;
+
+            return ColoredBox(
+              color: PasteColors.surface,
+              child: Row(
+                children: [
+                  // Left Pane (Collections Tree + Bottom Tag Selector)
+                  SizedBox(
+                    width: _leftPaneWidth,
+                    child: ColoredBox(
+                      color: PasteColors.sidebar,
+                      child: _buildLeftPane(),
+                    ),
+                  ),
+                  _VerticalSplitter(
+                    onDrag: (dx) => setState(() {
+                      _leftPaneWidth = (_leftPaneWidth + dx).clamp(190.0, 420.0);
+                    }),
+                  ),
+                  // Center Pane (Zotero Toolbar + High-Density Zebra Table)
+                  Expanded(child: _buildCenterPane(showVenueCol: showVenueCol)),
+                  // Collapsible Right Zotero Item Pane
+                  if (vm.showInspector) ...[
+                    _VerticalSplitter(
+                      onDrag: (dx) => setState(() {
+                        _rightPaneWidth =
+                            (_rightPaneWidth - dx).clamp(270.0, 500.0);
+                      }),
+                    ),
+                    SizedBox(
+                      width: _rightPaneWidth,
+                      child: ColoredBox(
+                        color: PasteColors.sidebar,
+                        child: _ZoteroItemInspector(
+                          vm: vm,
+                          onOpenCanvas: widget.onOpenCanvas,
+                          onAttachPdf: _pickAndAttachPdf,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          },
         );
       },
     );

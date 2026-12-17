@@ -42,10 +42,20 @@ impl FontRegistry {
         // 2. Discover OS system fonts (focused on CJK + clean sans/serif fallbacks to keep RAM lean)
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        #[cfg(target_os = "android")]
+        {
+            for dir in ["/system/fonts", "/product/fonts", "/vendor/fonts"] {
+                if std::path::Path::new(dir).exists() {
+                    db.load_fonts_dir(dir);
+                }
+            }
+        }
 
         let preferred_cjk_keywords = [
             "noto sans cjk",
             "noto serif cjk",
+            "noto sans sc",
+            "noto serif sc",
             "source han",
             "wenquanyi",
             "ar pl",
@@ -57,6 +67,11 @@ impl FontRegistry {
             "simhei",
             "sarasa",
             "lxgw",
+            "harmonyos",
+            "mi sans",
+            "misans",
+            "oppo sans",
+            "sec cjk",
             "cjk",
         ];
 

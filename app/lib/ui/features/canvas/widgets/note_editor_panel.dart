@@ -11,10 +11,12 @@ class NoteEditorPanel extends StatefulWidget {
     super.key,
     required this.vm,
     required this.note,
+    this.isBottomSheet = false,
   });
 
   final CanvasViewModel vm;
   final NoteBlockModel note;
+  final bool isBottomSheet;
 
   @override
   State<NoteEditorPanel> createState() => _NoteEditorPanelState();
@@ -56,15 +58,19 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
     final isTypst = widget.note.format == NoteFormat.typst;
 
     return Container(
-      width: 420,
-      decoration: const BoxDecoration(
+      width: widget.isBottomSheet ? double.infinity : 420,
+      decoration: BoxDecoration(
         color: PasteColors.surface,
-        border: Border(left: BorderSide(color: PasteColors.border)),
+        border: widget.isBottomSheet
+            ? const Border(top: BorderSide(color: PasteColors.border))
+            : const Border(left: BorderSide(color: PasteColors.border)),
         boxShadow: [
           BoxShadow(
-            color: Color(0x180F172A),
+            color: const Color(0x180F172A),
             blurRadius: 16,
-            offset: Offset(-4, 0),
+            offset: widget.isBottomSheet
+                ? const Offset(0, -4)
+                : const Offset(-4, 0),
           ),
         ],
       ),

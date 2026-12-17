@@ -125,6 +125,10 @@ class PasteFfiService {
   }
 
   static DynamicLibrary _loadLibrary(String? explicitPath) {
+    if (explicitPath == null && Platform.isAndroid) {
+      return DynamicLibrary.open('libpaste_ffi.so');
+    }
+
     final candidates = <String>[
       ?explicitPath,
       ?Platform.environment['PASTE_FFI_LIB'],

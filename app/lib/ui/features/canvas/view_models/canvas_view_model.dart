@@ -8,9 +8,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../../../data/repositories/canvas_repository.dart';
+import '../../../../data/services/android_platform_service.dart';
 import '../../../../data/services/clipboard_image_service.dart';
 import '../../../../domain/models/canvas_models.dart';
 import '../../../../domain/models/library_models.dart';
+import '../../../core/responsive.dart';
 
 enum CanvasTool {
   panSelect,
@@ -73,22 +75,37 @@ class TextSelectionDraft {
   }
 }
 
+class _StrokeHistoryEntry {
+  const _StrokeHistoryEntry({
+    required this.removed,
+    required this.added,
+  });
+
+  final List<StrokeModel> removed;
+  final List<StrokeModel> added;
+}
+
 class CanvasViewModel extends ChangeNotifier {
   CanvasViewModel({
     required this.item,
-    required this.pdfPath,
+    required String? pdfPath,
     required CanvasRepository repository,
     required ClipboardImageService clipboardService,
     this.initialPage,
+    this.onDemandFetchPdf,
   }) : _repo = repository,
-       _clipboard = clipboardService;
+       _clipboard = clipboardService {
+    _pdfPath = pdfPath;
+  }
 
   static const double noteHeaderHeightPt = 0.0;
   static const double noteBodyPadPt = 0.0;
 
   final LiteratureItem item;
-  final String? pdfPath;
+  String? _pdfPath;
+  String? get pdfPath => _pdfPath;
   final int? initialPage;
+  final Future<String?> Function(String itemId)? onDemandFetchPdf;
   final CanvasRepository _repo;
   final ClipboardImageService _clipboard;
 
@@ -128,8 +145,22 @@ class CanvasViewModel extends ChangeNotifier {
   double _penWidthPt = 2.0;
   double get penWidthPt => _penWidthPt;
 
-  bool _stylusOnlyInk = false;
+  bool _stylusOnlyInk = Platform.isAndroid;
   bool get stylusOnlyInk => _stylusOnlyInk;
+
+  // Phone / narrow-pane reading focus mode (fits PDF full-width + edge note badges)
+  bool _focusMode = false;
+  bool get focusMode => _focusMode;
+
+  bool _isFetchingRemote = false;
+  bool get isFetchingRemote => _isFetchingRemote;
+
+  // Undo / Redo history for ink drawing, erasing & lasso deletion
+  final List<_StrokeHistoryEntry> _undoStack = [];
+  final List<_StrokeHistoryEntry> _redoStack = [];
+  static const int _maxHistoryDepth = 60;
+  bool get canUndo => _undoStack.isNotEmpty;
+  bool get canRedo => _redoStack.isNotEmpty;
 
   // Dual-mode eraser configuration & live gesture state
   EraserMode _eraserMode = EraserMode.partial;
@@ -142,6 +173,7 @@ class CanvasViewModel extends ChangeNotifier {
   ui.Offset? get eraserCursorWorld => _eraserCursorWorld;
   ui.Offset? _lastEraseWorld;
   final Set<String> _eraseOriginalStrokeIds = {};
+  final Map<String, StrokeModel> _erasePreSnapshots = {};
   final Set<String> _pendingEraseDeletedIds = {};
   final Set<String> _pendingEraseUpsertedIds = {};
   int _splitPieceCounter = 0;
@@ -240,9 +272,27 @@ class CanvasViewModel extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // On-demand remote fetch (e.g., Android phone opening an uncached paper)
+      if (item.pdfSha256 != null &&
+          (_pdfPath == null || !File(_pdfPath!).existsSync()) &&
+          onDemandFetchPdf != null) {
+        _isFetchingRemote = true;
+        notifyListeners();
+        try {
+          final fetched = await onDemandFetchPdf!(item.id);
+          if (fetched != null && File(fetched).existsSync()) {
+            _pdfPath = fetched;
+          }
+        } catch (e) {
+          debugPrint('On-demand PDF fetch skipped: $e');
+        } finally {
+          _isFetchingRemote = false;
+        }
+      }
+
       _canvas = await _repo.loadCanvas(item.id);
-      if (pdfPath != null && File(pdfPath!).existsSync()) {
-        _pdfDoc = await PdfDocument.openFile(pdfPath!);
+      if (_pdfPath != null && File(_pdfPath!).existsSync()) {
+        _pdfDoc = await PdfDocument.openFile(_pdfPath!);
         _pageMetrics = [
           for (var i = 0; i < _pdfDoc!.pages.length; i++)
             PdfPageMetrics(
@@ -260,11 +310,19 @@ class CanvasViewModel extends ChangeNotifier {
       }
 
       _recomputeLayout();
+      final isCompact = viewportSize.width < PasteBreakpoints.compactMax;
+      _focusMode = isCompact;
       final targetPage = _pendingJumpPage ?? initialPage;
       _pendingJumpPage = null;
       if (targetPage != null && targetPage < _layout.pages.length) {
-        fitReadingView(viewportSize);
+        if (isCompact) {
+          fitPdfBody(viewportSize);
+        } else {
+          fitReadingView(viewportSize);
+        }
         jumpToPage(targetPage, viewportSize);
+      } else if (isCompact) {
+        fitPdfBody(viewportSize);
       } else {
         fitReadingView(viewportSize);
       }
@@ -432,18 +490,77 @@ class CanvasViewModel extends ChangeNotifier {
     _scheduleHighResLod(viewportSize, rerenderNotes: true);
   }
 
+  /// Atomic pinch-to-zoom + two-finger pan transform for smooth 60/120Hz touch navigation.
+  void zoomAndPanAt(
+    ui.Offset focalScreen,
+    double scaleFactor,
+    ui.Offset panDelta,
+    Size viewportSize,
+  ) {
+    _lastViewportSize = viewportSize;
+    final newZoom = (_zoom * scaleFactor).clamp(0.15, 6.0);
+    final focalWorld = screenToWorld(focalScreen);
+    _zoom = newZoom;
+    _pan = ui.Offset(
+      focalScreen.dx - focalWorld.dx * _zoom + panDelta.dx,
+      focalScreen.dy - focalWorld.dy * _zoom + panDelta.dy,
+    );
+    if (_zoom <= 1.10 && _highResTile != null) {
+      _highResTile!.image.dispose();
+      _highResTile = null;
+    }
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+  }
+
+  void setFocusMode(bool enabled, Size viewportSize) {
+    _focusMode = enabled;
+    if (enabled) {
+      fitPdfBody(viewportSize);
+    } else {
+      fitCanvas(viewportSize);
+    }
+  }
+
+  List<NoteBlockModel> notesForPage(int pageIndex) =>
+      _canvas.notes.where((n) => n.anchor.pageIndex == pageIndex).toList();
+
+  List<ImageBlockModel> imagesForPage(int pageIndex) =>
+      _canvas.images.where((img) => img.pageIndex == pageIndex).toList();
+
+  void focusOnNote(NoteBlockModel note, Size viewportSize) {
+    _lastViewportSize = viewportSize;
+    final rect = noteWorldRect(note);
+    if (rect == null) return;
+    _focusMode = false;
+    _zoom = ((viewportSize.width * 0.84) / math.max(180.0, rect.w)).clamp(
+      0.65,
+      2.2,
+    );
+    _pan = ui.Offset(
+      viewportSize.width * 0.5 - (rect.x + rect.w * 0.5) * _zoom,
+      viewportSize.height * 0.35 - (rect.y + rect.h * 0.5) * _zoom,
+    );
+    _selectedNoteId = note.id;
+    notifyListeners();
+    ensureVisiblePagesRendered(viewportSize);
+    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+  }
+
   void fitPdfBody(Size viewportSize) {
     _lastViewportSize = viewportSize;
     if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
     final curIdx = currentVisiblePage(viewportSize);
     final page = _layout.pages[curIdx.clamp(0, _layout.pages.length - 1)];
     final pdf = page.pdfWorldRect;
-    _zoom = ((viewportSize.width - 96) / math.max(100.0, pdf.w)).clamp(
-      0.5,
+    final hPad = viewportSize.width < PasteBreakpoints.compactMax ? 16.0 : 96.0;
+    _zoom = ((viewportSize.width - hPad) / math.max(100.0, pdf.w)).clamp(
+      0.45,
       2.8,
     );
     final x = (viewportSize.width - pdf.w * _zoom) * 0.5 - pdf.x * _zoom;
-    _pan = ui.Offset(x, 20 - pdf.y * _zoom);
+    _pan = ui.Offset(x, 16 - pdf.y * _zoom);
     notifyListeners();
     ensureVisiblePagesRendered(viewportSize);
     _scheduleHighResLod(viewportSize, rerenderNotes: true);
@@ -1095,8 +1212,144 @@ class CanvasViewModel extends ChangeNotifier {
     );
 
     _canvas = _canvas.copyWith(strokes: [..._canvas.strokes, stroke]);
+    _pushHistory(_StrokeHistoryEntry(removed: const [], added: [stroke]));
     notifyListeners();
     await _repo.upsertStroke(item.id, stroke);
+  }
+
+  /// Abort an uncommitted in-progress stroke (e.g., when a second finger lands for pinch-zoom).
+  void cancelActiveStroke() {
+    if (_activeStrokePage == null && _activeStrokePoints.isEmpty) return;
+    _activeStrokePage = null;
+    _activeStrokePoints.clear();
+    notifyListeners();
+  }
+
+  /// Commit a finalized high-frequency stylus stroke captured by Android's Jetpack Ink
+  /// front-buffered `InProgressStrokesView` overlay.
+  Future<void> commitNativeStylusStroke(
+    NativeStylusStrokeEvent event,
+    ui.Offset viewportOriginGlobal,
+  ) async {
+    if (_disposed || event.samples.isEmpty || _layout.pages.isEmpty) return;
+
+    final firstLocal = ui.Offset(
+      event.samples.first.xLogical - viewportOriginGlobal.dx,
+      event.samples.first.yLogical - viewportOriginGlobal.dy,
+    );
+    final firstWorld = screenToWorld(firstLocal);
+    final mapped = _layout.worldToPageLocal(firstWorld.dx, firstWorld.dy);
+    if (mapped == null || mapped.pageIndex >= _layout.pages.length) return;
+
+    final pageOrigin = _layout.pages[mapped.pageIndex].pdfWorldRect;
+    final pts = <StrokePoint>[];
+    for (final s in event.samples) {
+      final screenPos = ui.Offset(
+        s.xLogical - viewportOriginGlobal.dx,
+        s.yLogical - viewportOriginGlobal.dy,
+      );
+      final world = screenToWorld(screenPos);
+      final lx = world.dx - pageOrigin.x;
+      final ly = world.dy - pageOrigin.y;
+      if (pts.isNotEmpty) {
+        final dx = lx - pts.last.x;
+        final dy = ly - pts.last.y;
+        if (dx * dx + dy * dy < 0.28) continue;
+      }
+      pts.add(
+        StrokePoint(
+          x: lx,
+          y: ly,
+          pressure: s.pressure.clamp(0.05, 1.0),
+          tiltX: s.tilt,
+          dtMs: s.dtMs,
+        ),
+      );
+    }
+    if (pts.isEmpty) {
+      pts.add(
+        StrokePoint(
+          x: mapped.localX,
+          y: mapped.localY,
+          pressure: event.samples.first.pressure.clamp(0.05, 1.0),
+          tiltX: event.samples.first.tilt,
+          dtMs: 0,
+        ),
+      );
+    }
+
+    final strokeTool = event.tool == 'highlighter'
+        ? StrokeTool.highlighter
+        : StrokeTool.pen;
+    final width = strokeTool == StrokeTool.highlighter
+        ? math.max(12.0, _penWidthPt * 5.0)
+        : _penWidthPt;
+    final opacity = strokeTool == StrokeTool.highlighter ? 0.34 : 1.0;
+
+    final stroke = StrokeModel(
+      id: 'st_${DateTime.now().microsecondsSinceEpoch}',
+      pageIndex: mapped.pageIndex,
+      tool: strokeTool,
+      colorArgb: event.colorArgb,
+      baseWidthPt: width,
+      opacity: opacity,
+      points: pts,
+      bbox: StrokeModel.computeBbox(pts, width + 2.0),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    _canvas = _canvas.copyWith(strokes: [..._canvas.strokes, stroke]);
+    _pushHistory(_StrokeHistoryEntry(removed: const [], added: [stroke]));
+    notifyListeners();
+    await _repo.upsertStroke(item.id, stroke);
+  }
+
+  void _pushHistory(_StrokeHistoryEntry entry) {
+    if (entry.removed.isEmpty && entry.added.isEmpty) return;
+    _undoStack.add(entry);
+    if (_undoStack.length > _maxHistoryDepth) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  Future<void> undo() async {
+    if (_undoStack.isEmpty) return;
+    final entry = _undoStack.removeLast();
+    _redoStack.add(entry);
+    await _applyStrokeDelta(toRemove: entry.added, toAdd: entry.removed);
+    _flash('已撤销');
+  }
+
+  Future<void> redo() async {
+    if (_redoStack.isEmpty) return;
+    final entry = _redoStack.removeLast();
+    _undoStack.add(entry);
+    await _applyStrokeDelta(toRemove: entry.removed, toAdd: entry.added);
+    _flash('已重做');
+  }
+
+  Future<void> _applyStrokeDelta({
+    required List<StrokeModel> toRemove,
+    required List<StrokeModel> toAdd,
+  }) async {
+    final removeIds = toRemove.map((s) => s.id).toSet();
+    final addIds = toAdd.map((s) => s.id).toSet();
+    final next = [
+      for (final s in _canvas.strokes)
+        if (!removeIds.contains(s.id) && !addIds.contains(s.id)) s,
+      ...toAdd,
+    ];
+    _selectedStrokeIds.removeWhere((id) => removeIds.contains(id));
+    _canvas = _canvas.copyWith(strokes: next);
+    notifyListeners();
+
+    for (final id in removeIds) {
+      await _repo.deleteStroke(item.id, id);
+    }
+    for (final s in toAdd) {
+      await _repo.upsertStroke(item.id, s);
+    }
   }
 
   // ---- Dual-Mode Vector Eraser (Partial Swept-Segment vs Whole-Stroke) ----
@@ -1105,6 +1358,9 @@ class CanvasViewModel extends ChangeNotifier {
     _eraseOriginalStrokeIds
       ..clear()
       ..addAll(_canvas.strokes.map((s) => s.id));
+    _erasePreSnapshots
+      ..clear()
+      ..addEntries(_canvas.strokes.map((s) => MapEntry(s.id, s)));
     _pendingEraseDeletedIds.clear();
     _pendingEraseUpsertedIds.clear();
     final world = screenToWorld(screenPos);
@@ -1146,9 +1402,23 @@ class CanvasViewModel extends ChangeNotifier {
     }
     final toDelete = Set<String>.from(_pendingEraseDeletedIds);
     final toUpsertIds = Set<String>.from(_pendingEraseUpsertedIds);
+    final removedSnaps = [
+      for (final id in toDelete)
+        if (_erasePreSnapshots.containsKey(id)) _erasePreSnapshots[id]!,
+    ];
+    final addedSnaps = [
+      for (final s in _canvas.strokes)
+        if (toUpsertIds.contains(s.id)) s,
+    ];
+    if (removedSnaps.isNotEmpty || addedSnaps.isNotEmpty) {
+      _pushHistory(
+        _StrokeHistoryEntry(removed: removedSnaps, added: addedSnaps),
+      );
+    }
     _pendingEraseDeletedIds.clear();
     _pendingEraseUpsertedIds.clear();
     _eraseOriginalStrokeIds.clear();
+    _erasePreSnapshots.clear();
     notifyListeners();
 
     for (final id in toDelete) {
@@ -1561,10 +1831,14 @@ class CanvasViewModel extends ChangeNotifier {
   Future<void> deleteSelectedStrokes() async {
     if (_selectedStrokeIds.isEmpty) return;
     final delIds = Set<String>.from(_selectedStrokeIds);
+    final deletedStrokes = _canvas.strokes
+        .where((s) => delIds.contains(s.id))
+        .toList();
     _selectedStrokeIds.clear();
     _canvas = _canvas.copyWith(
       strokes: _canvas.strokes.where((s) => !delIds.contains(s.id)).toList(),
     );
+    _pushHistory(_StrokeHistoryEntry(removed: deletedStrokes, added: const []));
     notifyListeners();
     for (final id in delIds) {
       await _repo.deleteStroke(item.id, id);

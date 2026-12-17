@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -6,15 +7,19 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../data/services/android_platform_service.dart';
 import '../../../../domain/models/canvas_models.dart';
+import '../../../core/responsive.dart';
 import '../../../core/theme.dart';
 import '../view_models/canvas_view_model.dart';
 import '../widgets/canvas_painters.dart';
+import '../widgets/mobile_margin_notes_sheet.dart';
 import '../widgets/note_editor_panel.dart';
 
 enum _ActiveDragKind {
   none,
   panCanvas,
+  pinchZoom,
   moveImage,
   resizeImage,
   moveNote,
@@ -27,19 +32,19 @@ enum _ActiveDragKind {
   moveLassoStrokes,
 }
 
-/// Unified Spatial Canvas reader tab styled cleanly like Zotero 7 PDF Reader:
-/// - Single 38px top tool strip (tools, page nav, zoom, custom canvas size configurator, macros)
-/// - Pure deterministic single-pointer state machine (zero image/canvas double-drag!)
-/// - Pure GPU world-space rendering (rock-solid from 15% to 600% zoom, zero disappearing UI!)
+/// Unified Spatial Canvas reader tab supporting Desktop, Android Tablet (Jetpack Ink
+/// front-buffered stylus + palm rejection), and Android Phone (Focus Mode + margin cards).
 class SpatialCanvasScreen extends StatefulWidget {
   const SpatialCanvasScreen({
     super.key,
     required this.viewModel,
     required this.onBackToLibrary,
+    this.isActiveTab = true,
   });
 
   final CanvasViewModel viewModel;
   final VoidCallback onBackToLibrary;
+  final bool isActiveTab;
 
   @override
   State<SpatialCanvasScreen> createState() => _SpatialCanvasScreenState();
@@ -47,16 +52,26 @@ class SpatialCanvasScreen extends StatefulWidget {
 
 class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   final FocusNode _focusNode = FocusNode();
+  final GlobalKey _viewportKey = GlobalKey();
 
   bool _spacePressed = false;
   bool _initialized = false;
   Size _viewportSize = const Size(1280, 800);
+  int _modalOpenCount = 0;
 
-  // Deterministic single-pointer interaction state machine
+  // Deterministic pointer & multi-touch state machine
   _ActiveDragKind _dragKind = _ActiveDragKind.none;
   String? _dragEntityId;
   SheetEdge? _dragSheetEdge;
   Offset? _lastPointerPos;
+
+  // Multi-touch pinch-to-zoom / two-finger pan / two-or-three finger tap undo/redo
+  final Map<int, Offset> _activeTouchPointers = {};
+  Offset? _lastPinchMid;
+  double? _lastPinchDist;
+  int _multiTouchStartMs = 0;
+  int _maxSimultaneousTouches = 0;
+  double _multiTouchMovedDist = 0.0;
 
   // Double-click detection on note cards (to open Typst/Markdown editor)
   String? _lastClickedNoteId;
@@ -88,8 +103,115 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   void initState() {
     super.initState();
     vm.addListener(_onVmChanged);
+    if (Platform.isAndroid && widget.isActiveTab) {
+      AndroidPlatformService.instance.setNativeStrokeListener(
+        _handleNativeStylusStroke,
+      );
+    }
     // Show floating left dock briefly on open, then auto-hide smoothly unless hovered/pinned
     _scheduleDockHide(delayMs: 1800);
+  }
+
+  @override
+  void didUpdateWidget(covariant SpatialCanvasScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (Platform.isAndroid && oldWidget.isActiveTab != widget.isActiveTab) {
+      if (widget.isActiveTab) {
+        AndroidPlatformService.instance.setNativeStrokeListener(
+          _handleNativeStylusStroke,
+        );
+      }
+      _scheduleSyncStylusOverlay();
+    }
+  }
+
+  Future<void> _handleNativeStylusStroke(NativeStylusStrokeEvent stroke) async {
+    if (!mounted || !widget.isActiveTab) return;
+    final box = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    final origin = box != null ? box.localToGlobal(Offset.zero) : Offset.zero;
+    await vm.commitNativeStylusStroke(stroke, origin);
+  }
+
+  void _scheduleSyncStylusOverlay() {
+    if (!Platform.isAndroid) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncAndroidStylusOverlay();
+    });
+  }
+
+  void _syncAndroidStylusOverlay() {
+    if (!Platform.isAndroid) return;
+    final isInkTool =
+        vm.tool == CanvasTool.pen || vm.tool == CanvasTool.highlighter;
+    final shouldEnable = widget.isActiveTab &&
+        isInkTool &&
+        !vm.isLoading &&
+        vm.editingNote == null &&
+        _modalOpenCount == 0 &&
+        !_showInkFlyout &&
+        !_showEraserFlyout;
+
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final screenSize = MediaQuery.sizeOf(context);
+    final isCompact = screenSize.width < PasteBreakpoints.compactMax;
+
+    final exclusionRectsPx = <Rect>[];
+    final box = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    final vpOrigin = box != null ? box.localToGlobal(Offset.zero) : Offset.zero;
+
+    // Exclude everything above the canvas viewport (top tab bar / status bar / compact header)
+    if (vpOrigin.dy > 0) {
+      exclusionRectsPx.add(
+        Rect.fromLTRB(0, 0, screenSize.width * dpr, vpOrigin.dy * dpr),
+      );
+    }
+
+    if (isCompact) {
+      // Exclude mobile bottom bar + right-edge margin badge
+      final vpBottom = (vpOrigin.dy + _viewportSize.height) * dpr;
+      exclusionRectsPx.add(
+        Rect.fromLTRB(0, vpBottom - 68 * dpr, screenSize.width * dpr, screenSize.height * dpr),
+      );
+      exclusionRectsPx.add(
+        Rect.fromLTRB(
+          (screenSize.width - 64) * dpr,
+          vpOrigin.dy * dpr,
+          screenSize.width * dpr,
+          vpBottom,
+        ),
+      );
+    } else {
+      // Exclude left floating tool dock hot-zone + bottom-right zoom pill
+      final leftW = _dockExpanded ? 76.0 : 32.0;
+      exclusionRectsPx.add(
+        Rect.fromLTRB(0, vpOrigin.dy * dpr, leftW * dpr, screenSize.height * dpr),
+      );
+      exclusionRectsPx.add(
+        Rect.fromLTRB(
+          (screenSize.width - 390) * dpr,
+          (screenSize.height - 64) * dpr,
+          screenSize.width * dpr,
+          screenSize.height * dpr,
+        ),
+      );
+    }
+
+    final baseWidthPt = vm.tool == CanvasTool.highlighter
+        ? math.max(12.0, vm.penWidthPt * 5.0)
+        : vm.penWidthPt;
+    final strokeWidthPx = (baseWidthPt * vm.zoom * dpr).clamp(2.0, 140.0);
+
+    unawaited(
+      AndroidPlatformService.instance.configureStylusOverlay(
+        enabled: shouldEnable,
+        stylusOnly: vm.stylusOnlyInk,
+        tool: vm.tool == CanvasTool.highlighter ? 'highlighter' : 'pen',
+        colorArgb: vm.penColorArgb,
+        strokeWidthPx: strokeWidthPx,
+        opacity: vm.tool == CanvasTool.highlighter ? 0.34 : 1.0,
+        exclusionRectsPx: exclusionRectsPx,
+      ),
+    );
   }
 
   void _openDock() {
@@ -162,12 +284,21 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         ),
       );
     }
+    if (Platform.isAndroid && mounted) {
+      _scheduleSyncStylusOverlay();
+    }
   }
 
   @override
   void dispose() {
     _dockHideTimer?.cancel();
     vm.removeListener(_onVmChanged);
+    if (Platform.isAndroid && widget.isActiveTab) {
+      AndroidPlatformService.instance.setNativeStrokeListener(null);
+      unawaited(
+        AndroidPlatformService.instance.configureStylusOverlay(enabled: false),
+      );
+    }
     _focusNode.dispose();
     super.dispose();
   }
@@ -191,6 +322,18 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     final ctrl = HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
 
+    if (ctrl && event.logicalKey == LogicalKeyboardKey.keyZ) {
+      if (HardwareKeyboard.instance.isShiftPressed) {
+        vm.redo();
+      } else {
+        vm.undo();
+      }
+      return KeyEventResult.handled;
+    }
+    if (ctrl && event.logicalKey == LogicalKeyboardKey.keyY) {
+      vm.redo();
+      return KeyEventResult.handled;
+    }
     if (ctrl && event.logicalKey == LogicalKeyboardKey.keyV) {
       vm.pasteClipboardImage(_viewportSize);
       return KeyEventResult.handled;
@@ -268,6 +411,9 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final screenW = MediaQuery.sizeOf(context).width;
+    final isCompact = screenW < PasteBreakpoints.compactMax;
+
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
@@ -277,25 +423,55 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         child: ListenableBuilder(
           listenable: vm,
           builder: (context, _) {
+            if (Platform.isAndroid) {
+              _scheduleSyncStylusOverlay();
+            }
+
+            final viewport = LayoutBuilder(
+              builder: (context, constraints) {
+                _viewportSize = constraints.biggest;
+                if (!_initialized && _viewportSize.width > 0) {
+                  _initialized = true;
+                  final dpr = MediaQuery.devicePixelRatioOf(context);
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) {
+                      vm.initialize(_viewportSize, dpr);
+                    }
+                  });
+                }
+                return KeyedSubtree(
+                  key: _viewportKey,
+                  child: _buildUnifiedCanvasViewport(isCompact: isCompact),
+                );
+              },
+            );
+
+            if (isCompact) {
+              return Column(
+                children: [
+                  _buildCompactMobileTopBar(),
+                  Expanded(child: viewport),
+                  if (vm.editingNote case final note?)
+                    SizedBox(
+                      height: math.max(
+                        240.0,
+                        MediaQuery.sizeOf(context).height * 0.42,
+                      ),
+                      child: NoteEditorPanel(
+                        vm: vm,
+                        note: note,
+                        isBottomSheet: true,
+                      ),
+                    )
+                  else
+                    _buildCompactMobileBottomBar(),
+                ],
+              );
+            }
+
             return Row(
               children: [
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      _viewportSize = constraints.biggest;
-                      if (!_initialized && _viewportSize.width > 0) {
-                        _initialized = true;
-                        final dpr = MediaQuery.devicePixelRatioOf(context);
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          if (mounted) {
-                            vm.initialize(_viewportSize, dpr);
-                          }
-                        });
-                      }
-                      return _buildUnifiedCanvasViewport();
-                    },
-                  ),
-                ),
+                Expanded(child: viewport),
                 if (vm.editingNote case final note?)
                   NoteEditorPanel(vm: vm, note: note),
               ],
@@ -510,6 +686,17 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
                         ),
                       ),
                       const _DockSep(),
+                      _DockToolBtn(
+                        icon: Icons.undo_rounded,
+                        tooltip: '撤销',
+                        onTap: vm.canUndo ? () => vm.undo() : null,
+                      ),
+                      _DockToolBtn(
+                        icon: Icons.redo_rounded,
+                        tooltip: '重做',
+                        onTap: vm.canRedo ? () => vm.redo() : null,
+                      ),
+                      const _DockSep(),
                       // Unified Transparent Note / Formula Block Tool
                       _DockToolBtn(
                         icon: Icons.edit_note_rounded,
@@ -517,16 +704,23 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
                         active: vm.tool == CanvasTool.placeNote,
                         onTap: () => vm.setTool(CanvasTool.placeNote),
                       ),
+                      if (Platform.isAndroid)
+                        _DockToolBtn(
+                          icon: Icons.camera_alt_outlined,
+                          tooltip: '拍照贴图',
+                          onTap: _captureCameraPhoto,
+                        ),
                       _DockToolBtn(
                         icon: Icons.image_outlined,
                         tooltip: '插入图片',
                         onTap: _pickAndInsertImage,
                       ),
-                      _DockToolBtn(
-                        icon: Icons.content_paste_rounded,
-                        tooltip: '粘贴截图',
-                        onTap: () => vm.pasteClipboardImage(_viewportSize),
-                      ),
+                      if (!Platform.isAndroid)
+                        _DockToolBtn(
+                          icon: Icons.content_paste_rounded,
+                          tooltip: '粘贴截图',
+                          onTap: () => vm.pasteClipboardImage(_viewportSize),
+                        ),
                       const _DockSep(),
                       _DockToolBtn(
                         icon: Icons.aspect_ratio_rounded,
@@ -945,9 +1139,23 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   // Unified Spatial Viewport + Deterministic Single-Pointer State Machine
   // ===========================================================================
 
-  Widget _buildUnifiedCanvasViewport() {
+  Widget _buildUnifiedCanvasViewport({required bool isCompact}) {
     if (vm.isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            if (vm.isFetchingRemote) ...[
+              const SizedBox(height: 12),
+              const Text(
+                '正在按需拉取远端 PDF 与批注…',
+                style: TextStyle(fontSize: 13, color: PasteColors.inkMuted),
+              ),
+            ],
+          ],
+        ),
+      );
     }
 
     return ClipRect(
@@ -988,11 +1196,16 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
             ),
           ),
 
-          // Left-Docked Floating Auto-Hide Tool Palette + Ink Flyout
-          ..._buildLeftFloatingDockLayers(),
+          if (!isCompact) ...[
+            // Left-Docked Floating Auto-Hide Tool Palette + Ink Flyout (Desktop & Tablet)
+            ..._buildLeftFloatingDockLayers(),
 
-          // Compact Floating Bottom-Right Page & Zoom Pill
-          _buildFloatingBottomRightPill(),
+            // Compact Floating Bottom-Right Page & Zoom Pill
+            _buildFloatingBottomRightPill(),
+          ] else ...[
+            // Right-edge margin notes anchor badge for Phone Focus Mode
+            _buildCompactMarginBadge(),
+          ],
 
           // Floating Selection Action Pill (Highlight / Derive Typst / Copy)
           if (vm.selectionDraft case final draft?)
@@ -1137,6 +1350,39 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
       });
       if (!_dockPinned) _scheduleDockHide(delayMs: 600);
     }
+
+    // Palm contact size guard on touchscreens (large palm patches ignored silently)
+    if (event.kind == PointerDeviceKind.touch && event.radiusMajor > 26.0) {
+      return;
+    }
+
+    // Track multi-touch fingers for silky 2-finger pinch-to-zoom, pan & tap undo/redo
+    if (event.kind == PointerDeviceKind.touch) {
+      _activeTouchPointers[event.pointer] = event.localPosition;
+      if (_activeTouchPointers.length >= 2) {
+        if (_dragKind == _ActiveDragKind.drawInk) {
+          vm.cancelActiveStroke();
+        } else if (_dragKind == _ActiveDragKind.eraseInk) {
+          vm.finishEraseGesture();
+        }
+        if (_dragKind != _ActiveDragKind.pinchZoom) {
+          _multiTouchStartMs = DateTime.now().millisecondsSinceEpoch;
+          _multiTouchMovedDist = 0.0;
+        }
+        _maxSimultaneousTouches = math.max(
+          _maxSimultaneousTouches,
+          _activeTouchPointers.length,
+        );
+        _dragKind = _ActiveDragKind.pinchZoom;
+        _dragEntityId = null;
+        _dragSheetEdge = null;
+        final pts = _activeTouchPointers.values.toList();
+        _lastPinchMid = (pts[0] + pts[1]) * 0.5;
+        _lastPinchDist = math.max(1.0, (pts[0] - pts[1]).distance);
+        return;
+      }
+    }
+
     _lastPointerPos = event.localPosition;
     _dragKind = _ActiveDragKind.none;
     _dragEntityId = null;
@@ -1151,11 +1397,25 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         (event.buttons & kMiddleMouseButton) != 0 ||
         (event.buttons & kSecondaryMouseButton) != 0;
 
-    // 1. Stylus eraser tail or barrel button -> instant dual-mode erase
+    // 1. Stylus eraser tail or secondary barrel button -> instant dual-mode erase
     if (event.kind == PointerDeviceKind.invertedStylus ||
         (isStylus && (event.buttons & kSecondaryStylusButton) != 0)) {
       _dragKind = _ActiveDragKind.eraseInk;
       vm.beginEraseGesture(event.localPosition);
+      return;
+    }
+
+    // 1b. Stylus primary barrel button -> instant freehand ink lasso selection/drag
+    if (isStylus && (event.buttons & kPrimaryStylusButton) != 0) {
+      final world = vm.screenToWorld(event.localPosition);
+      if (vm.hasLassoSelection &&
+          vm.hitTestLassoSelection(world.dx, world.dy) ==
+              LassoHitPart.moveBody) {
+        _dragKind = _ActiveDragKind.moveLassoStrokes;
+        return;
+      }
+      _dragKind = _ActiveDragKind.drawLasso;
+      vm.beginLasso(event.localPosition);
       return;
     }
 
@@ -1315,6 +1575,28 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
+    if (event.kind == PointerDeviceKind.touch &&
+        _activeTouchPointers.containsKey(event.pointer)) {
+      final prevTouch = _activeTouchPointers[event.pointer]!;
+      _activeTouchPointers[event.pointer] = event.localPosition;
+      _multiTouchMovedDist += (event.localPosition - prevTouch).distance;
+      if (_dragKind == _ActiveDragKind.pinchZoom) {
+        if (_activeTouchPointers.length >= 2) {
+          final pts = _activeTouchPointers.values.toList();
+          final mid = (pts[0] + pts[1]) * 0.5;
+          final dist = math.max(1.0, (pts[0] - pts[1]).distance);
+          final prevMid = _lastPinchMid ?? mid;
+          final prevDist = _lastPinchDist ?? dist;
+          final scaleFactor = (dist / prevDist).clamp(0.7, 1.4);
+          final panDelta = mid - prevMid;
+          _lastPinchMid = mid;
+          _lastPinchDist = dist;
+          vm.zoomAndPanAt(mid, scaleFactor, panDelta, _viewportSize);
+        }
+        return;
+      }
+    }
+
     final prev = _lastPointerPos;
     _lastPointerPos = event.localPosition;
     final screenDelta = prev != null ? event.localPosition - prev : Offset.zero;
@@ -1322,6 +1604,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
     switch (_dragKind) {
       case _ActiveDragKind.none:
+      case _ActiveDragKind.pinchZoom:
         return;
       case _ActiveDragKind.panCanvas:
         vm.panBy(screenDelta, _viewportSize);
@@ -1366,7 +1649,37 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     }
   }
 
-  void _handlePointerUp(PointerEvent _) {
+  void _handlePointerUp(PointerEvent event) {
+    if (event.kind == PointerDeviceKind.touch) {
+      _activeTouchPointers.remove(event.pointer);
+      if (_dragKind == _ActiveDragKind.pinchZoom) {
+        if (_activeTouchPointers.length >= 2) {
+          final pts = _activeTouchPointers.values.toList();
+          _lastPinchMid = (pts[0] + pts[1]) * 0.5;
+          _lastPinchDist = math.max(1.0, (pts[0] - pts[1]).distance);
+          return;
+        }
+        if (_activeTouchPointers.isEmpty) {
+          final elapsed =
+              DateTime.now().millisecondsSinceEpoch - _multiTouchStartMs;
+          if (elapsed < 270 && _multiTouchMovedDist < 24.0) {
+            if (_maxSimultaneousTouches == 2) {
+              vm.undo();
+            } else if (_maxSimultaneousTouches >= 3) {
+              vm.redo();
+            }
+          }
+          _dragKind = _ActiveDragKind.none;
+          _lastPinchMid = null;
+          _lastPinchDist = null;
+          _maxSimultaneousTouches = 0;
+          _multiTouchMovedDist = 0.0;
+          setState(() {});
+        }
+        return;
+      }
+    }
+
     final kind = _dragKind;
     final entityId = _dragEntityId;
     _dragKind = _ActiveDragKind.none;
@@ -1472,11 +1785,349 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   }
 
   Future<void> _pickAndInsertImage() async {
-    final file = await FilePicker.pickFile(type: FileType.image);
-    final path = file?.path;
-    if (path != null) {
-      await vm.addImageFile(path, _viewportSize);
+    _modalOpenCount++;
+    _scheduleSyncStylusOverlay();
+    try {
+      final file = await FilePicker.pickFile(type: FileType.image);
+      final path = file?.path;
+      if (path != null) {
+        await vm.addImageFile(path, _viewportSize);
+      }
+    } finally {
+      _modalOpenCount = math.max(0, _modalOpenCount - 1);
+      _scheduleSyncStylusOverlay();
     }
+  }
+
+  Future<void> _captureCameraPhoto() async {
+    _modalOpenCount++;
+    _scheduleSyncStylusOverlay();
+    try {
+      final path = await AndroidPlatformService.instance.captureCameraPhoto();
+      if (path != null && mounted) {
+        await vm.addImageFile(path, _viewportSize);
+      }
+    } finally {
+      _modalOpenCount = math.max(0, _modalOpenCount - 1);
+      _scheduleSyncStylusOverlay();
+    }
+  }
+
+  // ===========================================================================
+  // Compact Phone Chrome (Focus Mode Top Bar + Edge Margin Badge + Bottom Bar)
+  // ===========================================================================
+
+  Widget _buildCompactMobileTopBar() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: PasteColors.toolbarBg,
+        border: Border(bottom: BorderSide(color: PasteColors.border)),
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: SizedBox(
+          height: 48,
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: '返回文库',
+                icon: const Icon(Icons.arrow_back_rounded, size: 21),
+                onPressed: widget.onBackToLibrary,
+              ),
+              Expanded(
+                child: Text(
+                  vm.item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                    color: PasteColors.ink,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ActionChip(
+                  visualDensity: VisualDensity.compact,
+                  avatar: Icon(
+                    vm.focusMode
+                        ? Icons.article_outlined
+                        : Icons.fit_screen_outlined,
+                    size: 16,
+                    color: PasteColors.accent,
+                  ),
+                  label: Text(
+                    vm.focusMode ? '正文聚焦' : '全画布',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: PasteColors.accent,
+                    ),
+                  ),
+                  backgroundColor: PasteColors.accentSoft,
+                  side: BorderSide.none,
+                  onPressed: () =>
+                      vm.setFocusMode(!vm.focusMode, _viewportSize),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCompactMarginBadge() {
+    final curPage = vm.layout.pages.isEmpty
+        ? 0
+        : vm.currentVisiblePage(_viewportSize);
+    final pageCount =
+        vm.notesForPage(curPage).length + vm.imagesForPage(curPage).length;
+    final totalCount = vm.canvas.notes.length + vm.canvas.images.length;
+
+    return Positioned(
+      right: 10,
+      top: 14,
+      child: Material(
+        color: const Color(0xF5FFFFFF),
+        elevation: 3,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: PasteColors.border),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: () => _openMobileMarginSheet(curPage),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.sticky_note_2_outlined,
+                  size: 16,
+                  color: pageCount > 0
+                      ? PasteColors.accent
+                      : PasteColors.inkMuted,
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  pageCount > 0
+                      ? '本页 $pageCount 条批注'
+                      : (totalCount > 0 ? '批注 ($totalCount)' : '批注'),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: pageCount > 0
+                        ? PasteColors.accent
+                        : PasteColors.inkMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openMobileMarginSheet(int curPage) async {
+    _modalOpenCount++;
+    _scheduleSyncStylusOverlay();
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => MobileMarginNotesSheet(
+          vm: vm,
+          currentPageIndex: curPage,
+          viewportSize: _viewportSize,
+          onAddNote: () {
+            vm.createNoteAtScreen(
+              Offset(_viewportSize.width * 0.5, _viewportSize.height * 0.35),
+            );
+          },
+          onAddImage: _pickAndInsertImage,
+          onCapturePhoto: Platform.isAndroid ? _captureCameraPhoto : null,
+        ),
+      );
+    } finally {
+      _modalOpenCount = math.max(0, _modalOpenCount - 1);
+      _scheduleSyncStylusOverlay();
+    }
+  }
+
+  Future<void> _openMobileInkSheet() async {
+    _modalOpenCount++;
+    _scheduleSyncStylusOverlay();
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        builder: (ctx) => ListenableBuilder(
+          listenable: vm,
+          builder: (_, _) => SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '画笔与防误触设置',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      for (final (argb, _) in _inkPalette)
+                        InkWell(
+                          onTap: () => vm.setPenColor(argb),
+                          borderRadius: BorderRadius.circular(18),
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: Color(argb),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: vm.penColorArgb == argb
+                                    ? PasteColors.accent
+                                    : Colors.white,
+                                width: 2.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      const Text('笔迹粗细'),
+                      Expanded(
+                        child: Slider(
+                          value: vm.penWidthPt.clamp(0.8, 8.0),
+                          min: 0.8,
+                          max: 8.0,
+                          onChanged: vm.setPenWidth,
+                        ),
+                      ),
+                      Text('${vm.penWidthPt.toStringAsFixed(1)} pt'),
+                    ],
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('仅手写笔墨迹（手指平移缩放）'),
+                    value: vm.stylusOnlyInk,
+                    onChanged: vm.setStylusOnlyInk,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    } finally {
+      _modalOpenCount = math.max(0, _modalOpenCount - 1);
+      _scheduleSyncStylusOverlay();
+    }
+  }
+
+  Widget _buildCompactMobileBottomBar() {
+    final totalPages = vm.layout.pages.length;
+    final curPage =
+        totalPages == 0 ? 0 : vm.currentVisiblePage(_viewportSize) + 1;
+
+    return Container(
+      decoration: const BoxDecoration(
+        color: PasteColors.surface,
+        border: Border(top: BorderSide(color: PasteColors.border)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 54,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              _MobileBarBtn(
+                icon: Icons.near_me_outlined,
+                label: '漫游',
+                active: vm.tool == CanvasTool.panSelect,
+                onTap: () => vm.setTool(CanvasTool.panSelect),
+              ),
+              _MobileBarBtn(
+                icon: Icons.edit_outlined,
+                label: '画笔',
+                active: vm.tool == CanvasTool.pen,
+                onTap: () {
+                  if (vm.tool == CanvasTool.pen) {
+                    _openMobileInkSheet();
+                  } else {
+                    vm.setTool(CanvasTool.pen);
+                  }
+                },
+              ),
+              _MobileBarBtn(
+                icon: Icons.auto_fix_normal_outlined,
+                label: '橡皮',
+                active: vm.tool == CanvasTool.eraser,
+                onTap: () => vm.setTool(CanvasTool.eraser),
+              ),
+              _MobileBarBtn(
+                icon: Icons.edit_note_rounded,
+                label: '笔记',
+                active: vm.tool == CanvasTool.placeNote,
+                onTap: () => vm.createNoteAtScreen(
+                  Offset(_viewportSize.width * 0.5, _viewportSize.height * 0.35),
+                ),
+              ),
+              _MobileBarBtn(
+                icon: Platform.isAndroid
+                    ? Icons.camera_alt_outlined
+                    : Icons.image_outlined,
+                label: Platform.isAndroid ? '拍照' : '贴图',
+                onTap: Platform.isAndroid
+                    ? _captureCameraPhoto
+                    : _pickAndInsertImage,
+              ),
+              _MobileBarBtn(
+                icon: Icons.undo_rounded,
+                label: '撤销',
+                onTap: vm.canUndo ? () => vm.undo() : null,
+              ),
+              if (totalPages > 1)
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => vm.jumpToPage(
+                    curPage < totalPages ? curPage : 0,
+                    _viewportSize,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      '$curPage/$totalPages',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: PasteColors.ink,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _showCanvasSizeDialog() async {
@@ -1964,6 +2615,53 @@ class _ToolbarSep extends StatelessWidget {
       height: 18,
       margin: const EdgeInsets.symmetric(horizontal: 6),
       color: PasteColors.border,
+    );
+  }
+}
+
+class _MobileBarBtn extends StatelessWidget {
+  const _MobileBarBtn({
+    required this.icon,
+    required this.label,
+    this.active = false,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = onTap == null;
+    final color = disabled
+        ? const Color(0xFFCBD5E1)
+        : active
+        ? PasteColors.accent
+        : PasteColors.ink;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: SizedBox(
+        width: 48,
+        height: 46,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

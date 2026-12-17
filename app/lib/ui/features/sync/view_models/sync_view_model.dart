@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../data/repositories/sync_repository.dart';
+import '../../../../data/services/android_platform_service.dart';
 import '../../../../domain/models/sync_models.dart';
 
 class SyncViewModel extends ChangeNotifier {
@@ -201,7 +202,9 @@ class SyncViewModel extends ChangeNotifier {
 
   Future<void> launchBrowser(String url) async {
     try {
-      if (Platform.isLinux) {
+      if (Platform.isAndroid) {
+        await AndroidPlatformService.instance.openUrl(url);
+      } else if (Platform.isLinux) {
         await Process.start('xdg-open', [url]);
       } else if (Platform.isMacOS) {
         await Process.start('open', [url]);

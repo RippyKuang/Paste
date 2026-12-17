@@ -1,0 +1,787 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../../../domain/models/library_models.dart';
+import '../../../core/theme.dart';
+import '../view_models/library_view_model.dart';
+
+/// Compact phone / narrow-pane library workbench:
+/// - Navigation Drawer reuses the full Zotero collection tree & tag filter
+/// - Integrated FTS5 search bar (title, authors, tags, Typst/Markdown notes)
+/// - Quick horizontal status/tag filter chips
+/// - High-legibility touch cards with 1-tap reading, starring, and quick-manage sheet
+class MobileLibraryView extends StatelessWidget {
+  const MobileLibraryView({
+    super.key,
+    required this.vm,
+    required this.searchController,
+    required this.drawerContent,
+    required this.onOpenCanvas,
+    required this.onImportPdf,
+    required this.onAddByIdentifier,
+    required this.onCreateBlank,
+    required this.onImportBibtex,
+    required this.onLoadDemo,
+    required this.onAttachPdf,
+    this.syncAction,
+    this.onOpenSyncSettings,
+  });
+
+  final LibraryViewModel vm;
+  final TextEditingController searchController;
+  final Widget drawerContent;
+  final void Function(LiteratureItem item, {int? initialPage}) onOpenCanvas;
+  final VoidCallback onImportPdf;
+  final VoidCallback onAddByIdentifier;
+  final VoidCallback onCreateBlank;
+  final VoidCallback onImportBibtex;
+  final VoidCallback onLoadDemo;
+  final void Function(LiteratureItem item) onAttachPdf;
+  final Widget? syncAction;
+  final VoidCallback? onOpenSyncSettings;
+
+  String _scopeTitle() {
+    return switch (vm.scope) {
+      LibraryScope.all => '我的文库',
+      LibraryScope.recent => '最近阅读',
+      LibraryScope.starred => '星标文献',
+      LibraryScope.unfiled => '未分类条目',
+      LibraryScope.trash => '回收站',
+      LibraryScope.status => vm.activeStatus?.label ?? '按状态筛选',
+      LibraryScope.smartFilter => vm.activeSmartFilter?.name ?? '智能检索',
+      LibraryScope.collection =>
+        _findCollectionName(vm.collectionTree, vm.activeCollectionId) ?? '合集',
+    };
+  }
+
+  static String? _findCollectionName(
+    List<CollectionTreeNode> nodes,
+    String? id,
+  ) {
+    if (id == null) return null;
+    for (final n in nodes) {
+      if (n.collection.id == id) return n.collection.name;
+      final sub = _findCollectionName(n.children, id);
+      if (sub != null) return sub;
+    }
+    return null;
+  }
+
+  static List<(CollectionModel, int)> _flattenCollections(
+    List<CollectionTreeNode> nodes, [
+    int depth = 0,
+  ]) {
+    final out = <(CollectionModel, int)>[];
+    for (final n in nodes) {
+      out.add((n.collection, depth));
+      out.addAll(_flattenCollections(n.children, depth + 1));
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tagById = {for (final t in vm.tags) t.id: t};
+
+    return Scaffold(
+      backgroundColor: PasteColors.surface,
+      appBar: AppBar(
+        backgroundColor: PasteColors.toolbarBg,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, color: PasteColors.border),
+        ),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              _scopeTitle(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: PasteColors.ink,
+              ),
+            ),
+            Text(
+              '${vm.items.length} 篇文献',
+              style: const TextStyle(fontSize: 11.5, color: PasteColors.inkMuted),
+            ),
+          ],
+        ),
+        actions: [
+          if (syncAction != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: syncAction!,
+            )
+          else if (onOpenSyncSettings != null)
+            IconButton(
+              tooltip: '云同步设置',
+              icon: const Icon(Icons.cloud_sync_outlined, size: 22),
+              onPressed: onOpenSyncSettings,
+            ),
+        ],
+      ),
+      drawer: Drawer(
+        backgroundColor: PasteColors.sidebar,
+        child: SafeArea(child: drawerContent),
+      ),
+      floatingActionButton: FloatingActionButton(
+        tooltip: '添加或导入文献',
+        backgroundColor: PasteColors.accent,
+        foregroundColor: Colors.white,
+        onPressed: () => _showQuickAddSheet(context),
+        child: const Icon(Icons.add_rounded),
+      ),
+      body: Column(
+        children: [
+          // Search Bar (FTS5 full-text across title, authors, tags & Typst/Markdown notes)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+            child: TextField(
+              controller: searchController,
+              onChanged: vm.setSearchText,
+              style: const TextStyle(fontSize: 14),
+              decoration: InputDecoration(
+                hintText: '搜索标题、作者、标签或笔记公式…',
+                prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                suffixIcon: vm.searchText.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                        onPressed: () {
+                          searchController.clear();
+                          vm.setSearchText('');
+                        },
+                      )
+                    : null,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+              ),
+            ),
+          ),
+
+          // Horizontal Quick Filter Chips
+          SizedBox(
+            height: 40,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              children: [
+                _FilterChipBtn(
+                  label: '全部',
+                  selected: vm.scope == LibraryScope.all,
+                  onTap: vm.setScopeAll,
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '精读中',
+                  selected:
+                      vm.scope == LibraryScope.status &&
+                      vm.activeStatus == ReadingStatus.reading,
+                  onTap: () => vm.setScopeStatus(ReadingStatus.reading),
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '星标',
+                  selected: vm.scope == LibraryScope.starred,
+                  onTap: vm.setScopeStarred,
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '复现中',
+                  selected:
+                      vm.scope == LibraryScope.status &&
+                      vm.activeStatus == ReadingStatus.reproducing,
+                  onTap: () => vm.setScopeStatus(ReadingStatus.reproducing),
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '未读',
+                  selected:
+                      vm.scope == LibraryScope.status &&
+                      vm.activeStatus == ReadingStatus.unread,
+                  onTap: () => vm.setScopeStatus(ReadingStatus.unread),
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '已读',
+                  selected:
+                      vm.scope == LibraryScope.status &&
+                      vm.activeStatus == ReadingStatus.read,
+                  onTap: () => vm.setScopeStatus(ReadingStatus.read),
+                ),
+                if (vm.selectedTagIds.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  ActionChip(
+                    label: Text(
+                      '清除标签 (${vm.selectedTagIds.length})',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    onPressed: vm.clearTagFilters,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Divider(height: 1, color: PasteColors.border),
+
+          // Paper Cards List
+          Expanded(
+            child: vm.isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : vm.items.isEmpty
+                ? _buildEmptyMobileState()
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 88),
+                    itemCount: vm.items.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final item = vm.items[index];
+                      return _buildItemCard(context, item, tagById);
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyMobileState() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.menu_book_outlined,
+              size: 46,
+              color: PasteColors.inkMuted,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              '当前视图暂无文献',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: PasteColors.ink,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '点击右下角「+」导入 PDF、通过 DOI/arXiv 抓取，或连接 Google Drive 同步桌面端文库。',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 13, color: PasteColors.inkMuted),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  onPressed: onImportPdf,
+                  icon: const Icon(Icons.picture_as_pdf_outlined, size: 17),
+                  label: const Text('导入 PDF'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onLoadDemo,
+                  icon: const Icon(Icons.auto_awesome_outlined, size: 17),
+                  label: const Text('加载示例论文'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildItemCard(
+    BuildContext context,
+    LiteratureItem item,
+    Map<String, TagModel> tagById,
+  ) {
+    final statusColor = PasteTheme.statusColor(item.readingStatus);
+    final hits = vm.searchHitsByItem[item.id] ?? const [];
+    final isTrash = vm.scope == LibraryScope.trash;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(6),
+        onTap: isTrash
+            ? () => _showQuickManageSheet(context, item)
+            : () {
+                vm.selectItem(item.id);
+                onOpenCanvas(item);
+              },
+        onLongPress: () => _showQuickManageSheet(context, item),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 11, 6, 11),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // PDF / Doc icon + status dot
+              Padding(
+                padding: const EdgeInsets.only(top: 2, right: 10),
+                child: Column(
+                  children: [
+                    Icon(
+                      item.pdfSha256 != null
+                          ? Icons.picture_as_pdf_rounded
+                          : PasteTheme.itemTypeIcon(item.itemType),
+                      size: 20,
+                      color: item.pdfSha256 != null
+                          ? PasteColors.pdfRed
+                          : PasteColors.inkMuted,
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: statusColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // Main Metadata Column
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: PasteColors.ink,
+                        height: 1.32,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      [
+                        if (item.zoteroCreatorDisplay.isNotEmpty)
+                          item.zoteroCreatorDisplay,
+                        if (item.year != null) '${item.year}',
+                        if (item.venue.trim().isNotEmpty) item.venue.trim(),
+                      ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: PasteColors.inkMuted,
+                      ),
+                    ),
+                    if (item.tagIds.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: [
+                          for (final tid in item.tagIds.take(4))
+                            if (tagById[tid] case final tag?)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: PasteTheme.parseHexColor(
+                                    tag.color,
+                                  ).withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  tag.name,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                    color: PasteTheme.parseHexColor(tag.color),
+                                  ),
+                                ),
+                              ),
+                        ],
+                      ),
+                    ],
+                    if (hits.isNotEmpty) ...[
+                      const SizedBox(height: 5),
+                      Text(
+                        '命中笔记：${hits.first.snippet.replaceAll('\n', ' ')}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: PasteColors.accent,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              // Quick Star & Manage Action Column
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: item.starred ? '取消星标' : '加星标',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      item.starred
+                          ? Icons.star_rounded
+                          : Icons.star_border_rounded,
+                      size: 20,
+                      color: item.starred
+                          ? PasteColors.warmAmber
+                          : PasteColors.inkMuted,
+                    ),
+                    onPressed: () => vm.setItemStarred(item.id, !item.starred),
+                  ),
+                  IconButton(
+                    tooltip: '分类、标签与详情',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(
+                      Icons.more_horiz_rounded,
+                      size: 20,
+                      color: PasteColors.inkMuted,
+                    ),
+                    onPressed: () => _showQuickManageSheet(context, item),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickAddSheet(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.picture_as_pdf_outlined),
+              title: const Text('导入本地 PDF 文件…'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onImportPdf();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.auto_fix_high_outlined),
+              title: const Text('通过 DOI / arXiv ID 添加…'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onAddByIdentifier();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.note_add_outlined),
+              title: const Text('新建空白文献条目'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onCreateBlank();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.code_rounded),
+              title: const Text('导入 BibTeX…'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onImportBibtex();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.auto_awesome_outlined),
+              title: const Text('加载示例论文'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                onLoadDemo();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickManageSheet(
+    BuildContext context,
+    LiteratureItem initialItem,
+  ) async {
+    final flatCols = _flattenCollections(vm.collectionTree);
+    final newTagCtrl = TextEditingController();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => ListenableBuilder(
+        listenable: vm,
+        builder: (_, _) {
+          final current = vm.items
+                  .where((i) => i.id == initialItem.id)
+                  .firstOrNull ??
+              vm.allItems.where((i) => i.id == initialItem.id).firstOrNull ??
+              initialItem;
+          final isTrash = vm.scope == LibraryScope.trash;
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                14,
+                16,
+                MediaQuery.viewInsetsOf(ctx).bottom + 16,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      current.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: PasteColors.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+
+                    // Reading Status Quick Switcher
+                    const Text(
+                      '阅读状态',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: PasteColors.inkMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final st in ReadingStatus.values)
+                          ChoiceChip(
+                            label: Text(st.label),
+                            selected: current.readingStatus == st,
+                            onSelected: (_) =>
+                                vm.setItemReadingStatus(current.id, st),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                      ],
+                    ),
+
+                    // Multi-Belonging Collections
+                    if (flatCols.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      const Text(
+                        '所属合集（一文多归属，不复制 PDF）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: PasteColors.inkMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 160),
+                        child: ListView(
+                          shrinkWrap: true,
+                          children: [
+                            for (final (col, depth) in flatCols)
+                              CheckboxListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.only(
+                                  left: depth * 14.0,
+                                ),
+                                title: Text(
+                                  col.name,
+                                  style: const TextStyle(fontSize: 13.5),
+                                ),
+                                value: current.collectionIds.contains(col.id),
+                                onChanged: (checked) {
+                                  if (checked != null) {
+                                    vm.toggleItemCollection(
+                                      current.id,
+                                      col.id,
+                                      checked,
+                                    );
+                                  }
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    // Tags Toggle + Quick Add
+                    const SizedBox(height: 12),
+                    const Text(
+                      '标签',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: PasteColors.inkMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final tag in vm.tags)
+                          FilterChip(
+                            label: Text(tag.name),
+                            selected: current.tagIds.contains(tag.id),
+                            onSelected: (sel) =>
+                                vm.toggleItemTag(current.id, tag.id, sel),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: newTagCtrl,
+                            decoration: const InputDecoration(
+                              hintText: '输入新标签名…',
+                            ),
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          onPressed: () async {
+                            final name = newTagCtrl.text.trim();
+                            if (name.isEmpty) return;
+                            newTagCtrl.clear();
+                            await vm.createTag(name, '#2563EB');
+                            final created = vm.tags
+                                .where((t) => t.name == name)
+                                .firstOrNull;
+                            if (created != null) {
+                              await vm.toggleItemTag(
+                                current.id,
+                                created.id,
+                                true,
+                              );
+                            }
+                          },
+                          child: const Text('打标'),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 14),
+                    const Divider(height: 1),
+                    const SizedBox(height: 8),
+
+                    // Bottom Actions
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (!isTrash)
+                          FilledButton.icon(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              onOpenCanvas(current);
+                            },
+                            icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                            label: const Text('打开精读'),
+                          ),
+                        if (!isTrash)
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              onAttachPdf(current);
+                            },
+                            icon: const Icon(Icons.attach_file_rounded, size: 17),
+                            label: const Text('关联 PDF'),
+                          ),
+                        if (isTrash)
+                          FilledButton.icon(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              vm.restoreItem(current.id);
+                            },
+                            icon: const Icon(Icons.restore_rounded, size: 17),
+                            label: const Text('恢复条目'),
+                          )
+                        else
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              foregroundColor: PasteColors.crimson,
+                            ),
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              vm.deleteItem(current.id);
+                            },
+                            icon: const Icon(Icons.delete_outline_rounded, size: 17),
+                            label: const Text('移入回收站'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    newTagCtrl.dispose();
+  }
+}
+
+class _FilterChipBtn extends StatelessWidget {
+  const _FilterChipBtn({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+        ),
+      ),
+      selected: selected,
+      onSelected: (_) => onTap(),
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+    );
+  }
+}
