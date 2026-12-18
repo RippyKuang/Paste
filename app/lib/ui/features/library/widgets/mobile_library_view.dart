@@ -20,7 +20,9 @@ class MobileLibraryView extends StatelessWidget {
     required this.onAddByIdentifier,
     required this.onCreateBlank,
     required this.onImportBibtex,
-    required this.onLoadDemo,
+    required this.onCreateNote,
+    required this.onRenameNote,
+    required this.onDelete,
     required this.onAttachPdf,
     this.syncAction,
     this.onOpenSyncSettings,
@@ -34,7 +36,9 @@ class MobileLibraryView extends StatelessWidget {
   final VoidCallback onAddByIdentifier;
   final VoidCallback onCreateBlank;
   final VoidCallback onImportBibtex;
-  final VoidCallback onLoadDemo;
+  final VoidCallback onCreateNote;
+  final ValueChanged<LiteratureItem> onRenameNote;
+  final ValueChanged<LiteratureItem> onDelete;
   final void Function(LiteratureItem item) onAttachPdf;
   final Widget? syncAction;
   final VoidCallback? onOpenSyncSettings;
@@ -43,6 +47,7 @@ class MobileLibraryView extends StatelessWidget {
     return switch (vm.scope) {
       LibraryScope.all => '我的文库',
       LibraryScope.recent => '最近阅读',
+      LibraryScope.notes => '独立笔记',
       LibraryScope.starred => '星标文献',
       LibraryScope.unfiled => '未分类条目',
       LibraryScope.trash => '回收站',
@@ -106,8 +111,11 @@ class MobileLibraryView extends StatelessWidget {
               ),
             ),
             Text(
-              '${vm.items.length} 篇文献',
-              style: const TextStyle(fontSize: 11.5, color: PasteColors.inkMuted),
+              '${vm.items.length} 个条目',
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: PasteColors.inkMuted,
+              ),
             ),
           ],
         ),
@@ -179,6 +187,12 @@ class MobileLibraryView extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 _FilterChipBtn(
+                  label: '独立笔记',
+                  selected: vm.scope == LibraryScope.notes,
+                  onTap: vm.setScopeNotes,
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
                   label: '精读中',
                   selected:
                       vm.scope == LibraryScope.status &&
@@ -214,6 +228,12 @@ class MobileLibraryView extends StatelessWidget {
                       vm.scope == LibraryScope.status &&
                       vm.activeStatus == ReadingStatus.read,
                   onTap: () => vm.setScopeStatus(ReadingStatus.read),
+                ),
+                const SizedBox(width: 6),
+                _FilterChipBtn(
+                  label: '回收站',
+                  selected: vm.scope == LibraryScope.trash,
+                  onTap: vm.setScopeTrash,
                 ),
                 if (vm.selectedTagIds.isNotEmpty) ...[
                   const SizedBox(width: 6),
@@ -254,8 +274,11 @@ class MobileLibraryView extends StatelessWidget {
   }
 
   Widget _buildEmptyMobileState() {
+    if (vm.scope == LibraryScope.trash) {
+      return const Center(child: Text('回收站为空'));
+    }
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -267,7 +290,7 @@ class MobileLibraryView extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             const Text(
-              '当前视图暂无文献',
+              '当前视图暂无条目',
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w600,
@@ -276,7 +299,7 @@ class MobileLibraryView extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             const Text(
-              '点击右下角「+」导入 PDF、通过 DOI/arXiv 抓取，或连接 Google Drive 同步桌面端文库。',
+              '点击右下角「+」新建独立笔记、导入 PDF 或通过 DOI / arXiv 添加文献。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13, color: PasteColors.inkMuted),
             ),
@@ -292,9 +315,9 @@ class MobileLibraryView extends StatelessWidget {
                   label: const Text('导入 PDF'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: onLoadDemo,
-                  icon: const Icon(Icons.auto_awesome_outlined, size: 17),
-                  label: const Text('加载示例论文'),
+                  onPressed: onCreateNote,
+                  icon: const Icon(Icons.edit_note_rounded, size: 17),
+                  label: const Text('新建独立笔记'),
                 ),
               ],
             ),
@@ -343,15 +366,17 @@ class MobileLibraryView extends StatelessWidget {
                           ? PasteColors.pdfRed
                           : PasteColors.inkMuted,
                     ),
-                    const SizedBox(height: 6),
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: statusColor,
-                        shape: BoxShape.circle,
+                    if (!item.isStandaloneNote) ...[
+                      const SizedBox(height: 6),
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: statusColor,
+                          shape: BoxShape.circle,
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -374,6 +399,7 @@ class MobileLibraryView extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       [
+                        if (item.isStandaloneNote) '独立笔记',
                         if (item.zoteroCreatorDisplay.isNotEmpty)
                           item.zoteroCreatorDisplay,
                         if (item.year != null) '${item.year}',
@@ -400,9 +426,8 @@ class MobileLibraryView extends StatelessWidget {
                                   vertical: 2,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: PasteTheme.parseHexColor(
-                                    tag.color,
-                                  ).withValues(alpha: 0.12),
+                                  color: PasteTheme.parseHexColor(tag.color)
+                                      .withValues(alpha: 0.12),
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
@@ -432,33 +457,61 @@ class MobileLibraryView extends StatelessWidget {
                   ],
                 ),
               ),
-              // Quick Star & Manage Action Column
               Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  IconButton(
-                    tooltip: item.starred ? '取消星标' : '加星标',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      item.starred
-                          ? Icons.star_rounded
-                          : Icons.star_border_rounded,
-                      size: 20,
-                      color: item.starred
-                          ? PasteColors.warmAmber
-                          : PasteColors.inkMuted,
+                  if (isTrash)
+                    IconButton(
+                      tooltip: '还原到文库',
+                      icon: const Icon(Icons.restore_rounded, size: 20),
+                      onPressed: () => vm.restoreItem(item.id),
+                    )
+                  else
+                    IconButton(
+                      tooltip: item.starred ? '取消星标' : '加星标',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        item.starred
+                            ? Icons.star_rounded
+                            : Icons.star_border_rounded,
+                        size: 20,
+                        color: item.starred
+                            ? PasteColors.warmAmber
+                            : PasteColors.inkMuted,
+                      ),
+                      onPressed: () =>
+                          vm.setItemStarred(item.id, !item.starred),
                     ),
-                    onPressed: () => vm.setItemStarred(item.id, !item.starred),
-                  ),
-                  IconButton(
-                    tooltip: '分类、标签与详情',
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(
-                      Icons.more_horiz_rounded,
-                      size: 20,
-                      color: PasteColors.inkMuted,
-                    ),
-                    onPressed: () => _showQuickManageSheet(context, item),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: isTrash ? '彻底删除' : '移入回收站',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          isTrash
+                              ? Icons.delete_forever_outlined
+                              : Icons.delete_outline_rounded,
+                          size: 20,
+                          color: isTrash
+                              ? PasteColors.crimson
+                              : PasteColors.inkMuted,
+                        ),
+                        onPressed: () => onDelete(item),
+                      ),
+                      if (!isTrash)
+                        IconButton(
+                          tooltip: '分类、标签与详情',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(
+                            Icons.more_horiz_rounded,
+                            size: 20,
+                            color: PasteColors.inkMuted,
+                          ),
+                          onPressed: () => _showQuickManageSheet(context, item),
+                        ),
+                    ],
                   ),
                 ],
               ),
@@ -472,51 +525,54 @@ class MobileLibraryView extends StatelessWidget {
   Future<void> _showQuickAddSheet(BuildContext context) async {
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.picture_as_pdf_outlined),
-              title: const Text('导入本地 PDF 文件…'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                onImportPdf();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.auto_fix_high_outlined),
-              title: const Text('通过 DOI / arXiv ID 添加…'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                onAddByIdentifier();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.note_add_outlined),
-              title: const Text('新建空白文献条目'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                onCreateBlank();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.code_rounded),
-              title: const Text('导入 BibTeX…'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                onImportBibtex();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.auto_awesome_outlined),
-              title: const Text('加载示例论文'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                onLoadDemo();
-              },
-            ),
-          ],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined),
+                title: const Text('导入本地 PDF 文件…'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onImportPdf();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.edit_note_rounded),
+                title: const Text('新建独立笔记'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onCreateNote();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.auto_fix_high_outlined),
+                title: const Text('通过 DOI / arXiv ID 添加…'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onAddByIdentifier();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.note_add_outlined),
+                title: const Text('新建空白文献条目'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onCreateBlank();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.code_rounded),
+                title: const Text('导入 BibTeX…'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  onImportBibtex();
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -535,9 +591,8 @@ class MobileLibraryView extends StatelessWidget {
       builder: (ctx) => ListenableBuilder(
         listenable: vm,
         builder: (_, _) {
-          final current = vm.items
-                  .where((i) => i.id == initialItem.id)
-                  .firstOrNull ??
+          final current =
+              vm.items.where((i) => i.id == initialItem.id).firstOrNull ??
               vm.allItems.where((i) => i.id == initialItem.id).firstOrNull ??
               initialItem;
           final isTrash = vm.scope == LibraryScope.trash;
@@ -567,138 +622,140 @@ class MobileLibraryView extends StatelessWidget {
                     ),
                     const SizedBox(height: 12),
 
-                    // Reading Status Quick Switcher
-                    const Text(
-                      '阅读状态',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: PasteColors.inkMuted,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final st in ReadingStatus.values)
-                          ChoiceChip(
-                            label: Text(st.label),
-                            selected: current.readingStatus == st,
-                            onSelected: (_) =>
-                                vm.setItemReadingStatus(current.id, st),
-                            visualDensity: VisualDensity.compact,
+                    if (!isTrash) ...[
+                      if (!current.isStandaloneNote) ...[
+                        // Reading Status Quick Switcher
+                        const Text(
+                          '阅读状态',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: PasteColors.inkMuted,
                           ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final st in ReadingStatus.values)
+                              ChoiceChip(
+                                label: Text(st.label),
+                                selected: current.readingStatus == st,
+                                onSelected: (_) =>
+                                    vm.setItemReadingStatus(current.id, st),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                          ],
+                        ),
                       ],
-                    ),
+                      // Multi-Belonging Collections
+                      if (flatCols.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        const Text(
+                          '所属合集（可多选）',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: PasteColors.inkMuted,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 160),
+                          child: ListView(
+                            shrinkWrap: true,
+                            children: [
+                              for (final (col, depth) in flatCols)
+                                CheckboxListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.only(
+                                    left: depth * 14.0,
+                                  ),
+                                  title: Text(
+                                    col.name,
+                                    style: const TextStyle(fontSize: 13.5),
+                                  ),
+                                  value: current.collectionIds.contains(col.id),
+                                  onChanged: (checked) {
+                                    if (checked != null) {
+                                      vm.toggleItemCollection(
+                                        current.id,
+                                        col.id,
+                                        checked,
+                                      );
+                                    }
+                                  },
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
 
-                    // Multi-Belonging Collections
-                    if (flatCols.isNotEmpty) ...[
-                      const SizedBox(height: 14),
+                      // Tags Toggle + Quick Add
+                      const SizedBox(height: 12),
                       const Text(
-                        '所属合集（一文多归属，不复制 PDF）',
+                        '标签',
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
                           color: PasteColors.inkMuted,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 160),
-                        child: ListView(
-                          shrinkWrap: true,
-                          children: [
-                            for (final (col, depth) in flatCols)
-                              CheckboxListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.only(
-                                  left: depth * 14.0,
-                                ),
-                                title: Text(
-                                  col.name,
-                                  style: const TextStyle(fontSize: 13.5),
-                                ),
-                                value: current.collectionIds.contains(col.id),
-                                onChanged: (checked) {
-                                  if (checked != null) {
-                                    vm.toggleItemCollection(
-                                      current.id,
-                                      col.id,
-                                      checked,
-                                    );
-                                  }
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
-                    ],
-
-                    // Tags Toggle + Quick Add
-                    const SizedBox(height: 12),
-                    const Text(
-                      '标签',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: PasteColors.inkMuted,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final tag in vm.tags)
-                          FilterChip(
-                            label: Text(tag.name),
-                            selected: current.tagIds.contains(tag.id),
-                            onSelected: (sel) =>
-                                vm.toggleItemTag(current.id, tag.id, sel),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: newTagCtrl,
-                            decoration: const InputDecoration(
-                              hintText: '输入新标签名…',
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final tag in vm.tags)
+                            FilterChip(
+                              label: Text(tag.name),
+                              selected: current.tagIds.contains(tag.id),
+                              onSelected: (sel) =>
+                                  vm.toggleItemTag(current.id, tag.id, sel),
+                              visualDensity: VisualDensity.compact,
                             ),
-                            style: const TextStyle(fontSize: 13),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: newTagCtrl,
+                              decoration: const InputDecoration(
+                                hintText: '输入新标签名…',
+                              ),
+                              style: const TextStyle(fontSize: 13),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          onPressed: () async {
-                            final name = newTagCtrl.text.trim();
-                            if (name.isEmpty) return;
-                            newTagCtrl.clear();
-                            await vm.createTag(name, '#2563EB');
-                            final created = vm.tags
-                                .where((t) => t.name == name)
-                                .firstOrNull;
-                            if (created != null) {
-                              await vm.toggleItemTag(
-                                current.id,
-                                created.id,
-                                true,
-                              );
-                            }
-                          },
-                          child: const Text('打标'),
-                        ),
-                      ],
-                    ),
+                          const SizedBox(width: 8),
+                          FilledButton.tonal(
+                            onPressed: () async {
+                              final name = newTagCtrl.text.trim();
+                              if (name.isEmpty) return;
+                              newTagCtrl.clear();
+                              await vm.createTag(name, '#2563EB');
+                              final created = vm.tags
+                                  .where((t) => t.name == name)
+                                  .firstOrNull;
+                              if (created != null) {
+                                await vm.toggleItemTag(
+                                  current.id,
+                                  created.id,
+                                  true,
+                                );
+                              }
+                            },
+                            child: const Text('打标'),
+                          ),
+                        ],
+                      ),
 
-                    const SizedBox(height: 14),
-                    const Divider(height: 1),
-                    const SizedBox(height: 8),
-
+                      const SizedBox(height: 14),
+                      const Divider(height: 1),
+                      const SizedBox(height: 8),
+                    ],
                     // Bottom Actions
                     Wrap(
                       spacing: 8,
@@ -710,16 +767,33 @@ class MobileLibraryView extends StatelessWidget {
                               Navigator.of(ctx).pop();
                               onOpenCanvas(current);
                             },
-                            icon: const Icon(Icons.open_in_new_rounded, size: 17),
-                            label: const Text('打开精读'),
+                            icon: const Icon(
+                              Icons.open_in_new_rounded,
+                              size: 17,
+                            ),
+                            label: Text(
+                              current.isStandaloneNote ? '打开笔记' : '打开精读',
+                            ),
                           ),
-                        if (!isTrash)
+                        if (!isTrash && current.isStandaloneNote)
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              onRenameNote(current);
+                            },
+                            icon: const Icon(Icons.edit_outlined, size: 17),
+                            label: const Text('重命名笔记'),
+                          ),
+                        if (!isTrash && !current.isStandaloneNote)
                           OutlinedButton.icon(
                             onPressed: () {
                               Navigator.of(ctx).pop();
                               onAttachPdf(current);
                             },
-                            icon: const Icon(Icons.attach_file_rounded, size: 17),
+                            icon: const Icon(
+                              Icons.attach_file_rounded,
+                              size: 17,
+                            ),
                             label: const Text('关联 PDF'),
                           ),
                         if (isTrash)
@@ -729,20 +803,24 @@ class MobileLibraryView extends StatelessWidget {
                               vm.restoreItem(current.id);
                             },
                             icon: const Icon(Icons.restore_rounded, size: 17),
-                            label: const Text('恢复条目'),
-                          )
-                        else
-                          TextButton.icon(
-                            style: TextButton.styleFrom(
-                              foregroundColor: PasteColors.crimson,
-                            ),
-                            onPressed: () {
-                              Navigator.of(ctx).pop();
-                              vm.deleteItem(current.id);
-                            },
-                            icon: const Icon(Icons.delete_outline_rounded, size: 17),
-                            label: const Text('移入回收站'),
+                            label: const Text('还原到文库'),
                           ),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: PasteColors.crimson,
+                          ),
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            onDelete(current);
+                          },
+                          icon: Icon(
+                            isTrash
+                                ? Icons.delete_forever_outlined
+                                : Icons.delete_outline_rounded,
+                            size: 17,
+                          ),
+                          label: Text(isTrash ? '彻底删除' : '移入回收站'),
+                        ),
                       ],
                     ),
                   ],

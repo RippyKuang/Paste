@@ -17,7 +17,7 @@ flowchart TD
     end
 
     subgraph NATIVE["平台原生桥接层"]
-        INK["Android Jetpack Ink 前缓冲手写层 (120Hz 压感 / 防误触 / 笔身按键)"]
+        INK["Android Jetpack Ink 前缓冲层（等宽笔与荧光笔）"]
         PDFIUM["PDFium / pdfrx (分块高清渲染 + 文本选取提取)"]
         AUTH["OAuth2 / 系统剪贴板 / 相机 / 文件系统"]
     end
@@ -110,6 +110,7 @@ flowchart TD
 | 容器名 | Loro 类型 | 数据结构与性能关键设计 |
 | :--- | :--- | :--- |
 | `sheet_config` | `LoroMap` | 默认 A3/B5 留白配置 `{ leftPt, rightPt, topPt, bottomPt, pageGapPt, bgPattern }` 及单页自定义覆盖。 |
+| `page_edits` | `LoroList` | 按顺序记录在指定页前后插入空白页或删除指定页。原页使用 `source:<原始索引>`，新增页使用 UUID。笔迹、高亮、笔记和图片通过 `pageId` 绑定页面，旧版数据按原始页索引读取。生成画布快照时换算为可见页码，PDF 渲染缓存仍使用原始索引。 |
 | `preamble` | `LoroText` | 本文档专属 Typst 宏定义（如 `#let E = math.bb("E")`），编译时与全局宏合并。 |
 | `strokes` | `LoroMap<StrokeId, StrokeMap>` | **关键性能优化**：每条手写笔迹作为整体原子对象存储（不把单个采样点做成 CRDT 节点），采样点序列 `(x, y, pressure, tiltX, tiltY, dt)` 采用差分量化二进制块（每点约 6–8 字节，一条 200 点笔迹仅 ~1.5 KB），同时记录 `pageIndex`、`bbox`、`tool`、`colorArgb`、`baseWidthPt`、`transform`。多端同时落笔键完全隔离，删除即删键，移动/缩放改 `transform`。 |
 | `highlights` | `LoroMap<HighlightId, Highlight>` | 绑定 PDF 正文字符矩形的语义高亮 `{ pageIndex, rects, selectedText, colorArgb, linkedNoteId? }`。 |
@@ -149,11 +150,10 @@ flowchart TD
 5. **结构化笔记层（Typst & Markdown）**：
    - 浏览态直接作为画布原生态矢量级清晰图元渲染（随缩放倍率动态触发 LOD 重渲染，放大公式不发虚）；
    - 编辑态（桌面端双击 / 移动端点击编辑）弹出轻量悬浮编辑器或底部抽屉编辑器，保持被推导的 PDF 公式留在视野内，150ms 防抖本地实时重渲染。
-6. **矢量手写墨迹层（双层低延迟管线）**：
-   - **已提交墨迹层**：基于 Catmull-Rom 曲线拟合与压感丝带轮廓生成（variable-width outline polygon），缓存为 Impeller/Skia `Path` 并对密集页做分块位图缓存。
-   - **落笔实时层**：
-     - 桌面端：独立轻量化叠加层直出指针轨迹（落笔时不重绘下层 PDF/笔记）；
-     - 安卓平板（Phase 3）：落笔瞬间由原生 **Jetpack Ink（`InProgressStrokesView`）** 承接硬件前缓冲渲染（压感/倾斜/防手掌误触 `TOOL_TYPE_STYLUS`/笔身按键切橡皮擦与套索），抬笔瞬间无缝提交至 Flutter 矢量层并清空前缓冲。
+6. **矢量手写墨迹层**
+   - 压感笔的实时预览和已提交笔迹都调用 Flutter 的 `drawVectorStroke`，使用相同的压力曲线和笔尖收束算法。笔尖移动时只重绘独立的预览层。
+   - Android 上，等宽笔和荧光笔在整块视口都可书写时使用 Jetpack Ink 前缓冲。屏幕内有纸张边界时，Flutter 负责实时裁剪和绘制。
+   - 有限画布以每张纸的外缘为界，包含 PDF 周围的留白。笔尖离开再返回纸面时，保留相互独立的线段，一次撤销整笔。缩小纸张会裁剪显示范围，原有内容仍会保留。无限画布允许在任意位置书写。
 
 ---
 
@@ -247,7 +247,7 @@ sequenceDiagram
 | **Phase 1C：Zotero 级文献库 UI 与导入器** | 完成三栏文献库界面（无限级合集树、多归属、标签、状态、星标、Saved Search、FTS5 检索）、PDF 拖入、DOI/arXiv 自动元数据抓取、BibTeX 导入导出与 `zotero.sqlite` 直连迁移。 | 可导入真实 PDF/BibTeX/Zotero 库，修改分类不复制 PDF 文件，检索与筛选秒级响应。 |
 | **Phase 1D：A3/B5 统一空间画布（Linux MVP 闭环）** | 完成单视口空间画布：`pdfrx` PDF 渲染+文本选取高亮、可调 A3 留白纸面、R-Tree 视口裁剪、压感矢量墨迹（绘/擦/套索）、画布内实时离线 Typst/Markdown 块、剪贴板/拖放贴图与公式牵引锚点。 | 在 Linux 桌面完整跑通单篇论文多模态精读闭环，退出重启后全部状态无损恢复。 |
 | **Phase 2：Google Drive 本地优先同步** | 完成 `paste_sync`（OAuth2 PKCE + `drive.file`、`PasteLibrary/` Append-Only 上传、`changes.list` 增量拉取、快照压缩、开放可读 `exports/` 镜像）。 | 两个独立本地实例共享同一 Google Drive 目录，离线并发修改分类/笔记/墨迹后联网自动无损合并。 |
-| **Phase 3：Android 平板（原生手写）与手机端** | 配置 Android NDK 交叉编译 Rust Core；集成 Android **Jetpack Ink** 原生前缓冲低延迟手写层（压感/防误触/笔身按键）；实现平板交互栏与手机正文聚焦/拍照贴图模式。 | 安卓平板 S-Pen/通用触控笔流畅低延迟书写，手机小屏可便捷查阅、打标与拍照贴图，并与桌面端经 Google Drive 实时互通。 |
+| **Phase 3：Android 平板与手机端** | 用 Android NDK 交叉编译 Rust Core，集成 Flutter 压感书写和 Jetpack Ink 等宽笔预览，支持防误触、笔身按键、平板工具栏、手机正文聚焦和拍照贴图。 | 安卓平板 S-Pen/通用触控笔流畅低延迟书写，手机小屏可便捷查阅、打标与拍照贴图，并与桌面端经 Google Drive 实时互通。 |
 | **Phase 4：双向知识图谱与分发打包** | 跨文献 `[[引用]]` / `@citekey` 反链面板、PDF 全文后台索引、批注版 PDF 导出、Linux/Android/Windows/macOS 发行包构建。 | 完整科研精读工作流闭环，可日常投入使用。 |
 
 ---

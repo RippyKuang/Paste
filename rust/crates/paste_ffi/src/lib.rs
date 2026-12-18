@@ -10,9 +10,11 @@ use paste_model::{
 };
 use paste_store::PasteVault;
 use paste_sync::{SyncConfig, SyncCoordinator};
+use paste_typst::export::ExportLayout;
 use paste_typst::{RenderMeta, RenderRequest, TypstEngine};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
+use std::io::Write;
 use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ pub struct PasteEngine {
     vault: Arc<PasteVault>,
     sync: SyncCoordinator,
     typst: TypstEngine,
+    pdf_export: parking_lot::Mutex<Option<std::thread::JoinHandle<Result<()>>>>,
 }
 
 impl PasteEngine {
@@ -29,7 +32,7 @@ impl PasteEngine {
         let vault = Arc::new(PasteVault::open(&root)?);
         let sync = SyncCoordinator::new(vault.clone());
         let typst = TypstEngine::new(Some(root));
-        Ok(Self { vault, sync, typst })
+        Ok(Self { vault, sync, typst, pdf_export: Default::default() })
     }
 
     pub fn invoke(&self, method: &str, args: Value) -> Result<Value> {
@@ -292,6 +295,53 @@ impl PasteEngine {
             "get_canvas" => {
                 let item_id = req_str(&args, "itemId")?;
                 Ok(serde_json::to_value(self.vault.get_canvas(item_id)?)?)
+            }
+            "edit_page" => {
+                let item_id = req_str(&args, "itemId")?;
+                let count = serde_json::from_value(args["sourceCount"].clone())?;
+                let target = req_str(&args, "pageId")?;
+                let action = serde_json::from_value(args["action"].clone())?;
+                Ok(serde_json::to_value(self.vault.edit_page(item_id, count, target, action)?)?)
+            }
+            // Build off the Flutter thread. A private temporary file avoids
+            // sending an entire PDF through the JSON bridge as base64.
+            "start_pdf_export" => {
+                let item_id = req_str(&args, "itemId")?.to_owned();
+                let layout: ExportLayout = serde_json::from_value(args["layout"].clone())?;
+                let pdf_path = args["pdfPath"].as_str().map(PathBuf::from);
+                let output = PathBuf::from(req_str(&args, "output")?);
+                let mut job = self.pdf_export.lock();
+                anyhow::ensure!(job.is_none(), "已有 PDF 正在导出");
+                let vault = self.vault.clone();
+                *job = Some(std::thread::Builder::new()
+                    .name("paste-pdf-export".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let state = vault.get_canvas(&item_id)?;
+                        let bibliography = if state.notes.iter().any(|n| n.content.contains('@')) {
+                            vault.build_bibtex_string()?
+                        } else {
+                            String::new()
+                        };
+                        let typst = TypstEngine::new(Some(vault.root().to_owned()));
+                        let bytes = typst.export_canvas_pdf(
+                            &state, &layout, pdf_path.as_deref(),
+                            |img| vault.blobs().image_path(&img.img_sha256, &img.ext),
+                            &bibliography,
+                        )?;
+                        std::fs::File::create_new(output)?.write_all(&bytes)?;
+                        Ok(())
+                    })?);
+                Ok(json!(true))
+            }
+            "poll_pdf_export" => {
+                let mut job = self.pdf_export.lock();
+                let running = job.as_ref().ok_or_else(|| anyhow!("没有正在导出的 PDF"))?;
+                if !running.is_finished() {
+                    return Ok(json!(false));
+                }
+                job.take().unwrap().join().map_err(|_| anyhow!("PDF 导出意外中断"))??;
+                Ok(json!(true))
             }
             "set_sheet_config" => {
                 let item_id = req_str(&args, "itemId")?;

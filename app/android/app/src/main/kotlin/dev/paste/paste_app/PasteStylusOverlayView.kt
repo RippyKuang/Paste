@@ -2,6 +2,8 @@ package dev.paste.paste_app
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.view.MotionEvent
@@ -13,16 +15,16 @@ import androidx.ink.brush.Brush
 import androidx.ink.brush.StockBrushes
 import androidx.ink.strokes.Stroke
 import androidx.input.motionprediction.MotionEventPredictor
-import kotlin.math.max
 
 /**
  * Hardware front-buffered low-latency wet-ink overlay powered by Android Jetpack Ink
  * (`InProgressStrokesView` + `MotionEventPredictor` + unbuffered stylus dispatch).
  *
  * Layered directly above `FlutterView`:
- * - Intercepts active stylus (or finger when `stylusOnly == false`) inking strokes
- *   outside UI exclusion rectangles, rendering directly to the front buffer (<1 frame lag).
- * - Passes all finger touches (`TOOL_TYPE_FINGER` when `stylusOnly == true`),
+ * - Intercepts fixed-width strokes only when the viewport is entirely on paper.
+ * - Flutter draws pressure ink and any strokes near exposed paper edges with
+ *   the same pressure curve and clipping as the committed strokes.
+ * - Passes finger touches,
  *   eraser-tail events (`TOOL_TYPE_ERASER`), stylus barrel-button events, and UI clicks
  *   directly through to Flutter without latency or texture copies.
  * - On `ACTION_UP`, hands the full 120-240Hz historical sample stream to Flutter and clears
@@ -40,12 +42,13 @@ class PasteStylusOverlayView(
     private val predictor: MotionEventPredictor = MotionEventPredictor.newInstance(this)
 
     private var overlayEnabled: Boolean = false
-    private var stylusOnly: Boolean = true
+    private var itemId: String? = null
     private var activeTool: String = "pen"
     private var colorArgb: Int = 0xFF1D4ED8.toInt()
     private var strokeWidthPx: Float = 4.0f
+    private var widthPt: Double = 2.0
     private var opacity: Float = 1.0f
-    private var exclusionRectsPx: List<RectF> = emptyList()
+    private var canvasBoundsPx: RectF? = null
 
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeId: InProgressStrokeId? = null
@@ -60,6 +63,8 @@ class PasteStylusOverlayView(
     )
 
     private data class PendingStrokeCapture(
+        val itemId: String,
+        val widthPt: Double,
         val tool: String,
         val colorArgb: Long,
         val opacity: Double,
@@ -71,6 +76,7 @@ class PasteStylusOverlayView(
 
     init {
         setWillNotDraw(true)
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         isClickable = false
         isFocusable = false
         addView(inProgressStrokesView)
@@ -79,23 +85,24 @@ class PasteStylusOverlayView(
 
     fun configure(
         enabled: Boolean,
-        stylusOnly: Boolean,
+        itemId: String?,
         tool: String,
         colorArgb: Int,
         strokeWidthPx: Float,
+        widthPt: Double,
         opacity: Float,
-        exclusionRectsPx: List<RectF>,
+        canvasBoundsPx: RectF?,
     ) {
-        this.overlayEnabled = enabled
-        this.stylusOnly = stylusOnly
+        val useOverlay = enabled && itemId != null && (tool == "marker" || tool == "highlighter")
+        if (!useOverlay || this.itemId != itemId) cancelActiveStrokeIfAny(null)
+        this.overlayEnabled = useOverlay
+        this.itemId = itemId
+        this.widthPt = widthPt
         this.activeTool = tool
         this.colorArgb = colorArgb
-        this.strokeWidthPx = strokeWidthPx.coerceIn(1.5f, 160f)
+        this.strokeWidthPx = strokeWidthPx.coerceAtLeast(0.01f)
         this.opacity = opacity.coerceIn(0.05f, 1.0f)
-        this.exclusionRectsPx = exclusionRectsPx
-        if (!enabled) {
-            cancelActiveStrokeIfAny(null)
-        }
+        this.canvasBoundsPx = canvasBoundsPx
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -117,36 +124,31 @@ class PasteStylusOverlayView(
 
         val toolType = event.getToolType(actionIndex)
 
-        // Stylus tail eraser passes straight to Flutter's dual-mode vector eraser
-        if (toolType == MotionEvent.TOOL_TYPE_ERASER) {
+        // Flutter owns finger navigation/erasing, mouse input, and eraser tails.
+        if (toolType != MotionEvent.TOOL_TYPE_STYLUS) {
             return false
         }
 
         // Stylus side/barrel button passes straight to Flutter (instant erase/lasso shortcut)
         val barrelButtons =
             MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY
-        if (toolType == MotionEvent.TOOL_TYPE_STYLUS && (event.buttonState and barrelButtons) != 0) {
+        if ((event.buttonState and barrelButtons) != 0) {
             return false
         }
 
-        // Palm rejection: when stylusOnly is active, fingers pass straight to Flutter for pan/pinch
-        if (stylusOnly && toolType != MotionEvent.TOOL_TYPE_STYLUS) {
-            return false
-        }
-
-        // Ignore huge palm contact patches even when finger drawing is allowed
-        if (toolType == MotionEvent.TOOL_TYPE_FINGER && event.getSize(actionIndex) > 0.16f) {
-            return false
-        }
-
-        // Never intercept touches inside Flutter's floating dock, pills, or top chrome
         val xPx = event.getX(actionIndex)
         val yPx = event.getY(actionIndex)
-        for (rect in exclusionRectsPx) {
-            if (rect.contains(xPx, yPx)) {
-                return false
-            }
+        val viewport = canvasBoundsPx ?: return false
+        if (!viewport.contains(xPx, yPx)) return false
+
+        // The pointer can move beyond the viewport after DOWN. Mask the
+        // front buffer and clip the finished-stroke view during handoff.
+        inProgressStrokesView.maskPath = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
+            addRect(0f, 0f, width.toFloat(), height.toFloat(), Path.Direction.CW)
+            addRect(viewport, Path.Direction.CW)
         }
+        inProgressStrokesView.clipBounds = Rect().also { viewport.round(it) }
 
         // Begin ultra-low-latency unbuffered wet stroke!
         requestUnbufferedDispatch(event)
@@ -186,14 +188,8 @@ class PasteStylusOverlayView(
 
         when (action) {
             MotionEvent.ACTION_POINTER_DOWN -> {
-                val otherTool = event.getToolType(actionIndex)
-                // If stylus is drawing and a palm/finger rests on screen, silently absorb the palm
-                if (stylusOnly && otherTool != MotionEvent.TOOL_TYPE_STYLUS) {
-                    return true
-                }
-                // Second finger down while finger-drawing -> cancel accidental stroke so pinch works
-                cancelActiveStrokeIfAny(event)
-                return false
+                // The pen owns this stream until it lifts, including incidental palm contacts.
+                return true
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -262,6 +258,8 @@ class PasteStylusOverlayView(
                 )
 
                 pendingCaptures[strokeId] = PendingStrokeCapture(
+                    itemId = checkNotNull(itemId),
+                    widthPt = widthPt,
                     tool = activeTool,
                     colorArgb = colorArgb.toLong() and 0xFFFFFFFFL,
                     opacity = opacity.toDouble(),
@@ -331,6 +329,8 @@ class PasteStylusOverlayView(
                 )
             }
             val payload = mapOf<String, Any>(
+                "itemId" to cap.itemId,
+                "widthPt" to cap.widthPt,
                 "tool" to cap.tool,
                 "colorArgb" to cap.colorArgb,
                 "opacity" to cap.opacity,
@@ -342,11 +342,7 @@ class PasteStylusOverlayView(
 
     private fun buildBrush(): Brush {
         val isHighlighter = activeTool == "highlighter"
-        val family = if (isHighlighter) {
-            StockBrushes.highlighter()
-        } else {
-            StockBrushes.pressurePen()
-        }
+        val family = if (isHighlighter) StockBrushes.highlighter() else StockBrushes.marker()
         val effectiveAlpha = if (isHighlighter) {
             (opacity.coerceIn(0.15f, 0.5f) * 255f).toInt().coerceIn(24, 140)
         } else {
@@ -358,12 +354,11 @@ class PasteStylusOverlayView(
             Color.green(colorArgb),
             Color.blue(colorArgb),
         )
-        val effectiveSize = if (isHighlighter) max(strokeWidthPx, 10f) else max(strokeWidthPx, 2f)
-        val epsilon = (effectiveSize * 0.08f).coerceIn(0.25f, 2.0f)
+        val epsilon = (strokeWidthPx * 0.08f).coerceAtMost(2.0f)
         return Brush.createWithColorIntArgb(
             family = family,
             colorIntArgb = argb,
-            size = effectiveSize,
+            size = strokeWidthPx,
             epsilon = epsilon,
         )
     }

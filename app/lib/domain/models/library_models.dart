@@ -5,6 +5,7 @@ enum ItemType {
   book,
   thesis,
   report,
+  note,
   misc;
 
   String get wireValue => name;
@@ -16,6 +17,7 @@ enum ItemType {
     ItemType.book => 'Book',
     ItemType.thesis => 'Thesis',
     ItemType.report => 'Tech Report',
+    ItemType.note => '独立笔记',
     ItemType.misc => 'Misc',
   };
 
@@ -118,6 +120,8 @@ class LiteratureItem {
   final bool deleted;
   final List<String> collectionIds;
   final List<String> tagIds;
+
+  bool get isStandaloneNote => itemType == ItemType.note;
 
   String get authorsDisplay {
     if (authors.isEmpty) return 'Unknown Author';

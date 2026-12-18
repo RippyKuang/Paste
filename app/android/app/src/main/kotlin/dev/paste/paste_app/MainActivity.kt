@@ -46,6 +46,11 @@ class MainActivity : FlutterActivity() {
                 "captureCameraPhoto" -> handleCaptureCameraPhoto(result)
                 "configureStylusOverlay" -> handleConfigureStylusOverlay(call, result)
                 "getDeviceProfile" -> result.success(buildDeviceProfile())
+                "getFingerAction" -> result.success(getPreferences(MODE_PRIVATE).getString("fingerAction", null))
+                "setFingerAction" -> {
+                    getPreferences(MODE_PRIVATE).edit().putString("fingerAction", call.arguments as String).apply()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -75,6 +80,9 @@ class MainActivity : FlutterActivity() {
                 )
             }
         }
+        // Keep palms in the same MotionEvent stream as the pen. Flutter handles
+        // mixed input when a finger was already down before the pen landed.
+        contentRoot.isMotionEventSplittingEnabled = false
         contentRoot.addView(
             overlay,
             ViewGroup.LayoutParams(
@@ -93,29 +101,26 @@ class MainActivity : FlutterActivity() {
             return
         }
         val enabled = call.argument<Boolean>("enabled") ?: false
-        val stylusOnly = call.argument<Boolean>("stylusOnly") ?: true
         val tool = call.argument<String>("tool") ?: "pen"
         val colorLong = call.argument<Number>("colorArgb")?.toLong() ?: 0xFF1D4ED8L
         val strokeWidthPx = call.argument<Number>("strokeWidthPx")?.toFloat() ?: 4.0f
         val opacity = call.argument<Number>("opacity")?.toFloat() ?: 1.0f
 
-        val rawRects = call.argument<List<Map<String, Any>>>("exclusionRectsPx") ?: emptyList()
-        val rects = rawRects.mapNotNull { m ->
-            val l = (m["l"] as? Number)?.toFloat() ?: return@mapNotNull null
-            val t = (m["t"] as? Number)?.toFloat() ?: return@mapNotNull null
-            val r = (m["r"] as? Number)?.toFloat() ?: return@mapNotNull null
-            val b = (m["b"] as? Number)?.toFloat() ?: return@mapNotNull null
-            RectF(l, t, r, b)
-        }
+        fun toRect(values: Map<String, Number>) = RectF(
+            values.getValue("l").toFloat(), values.getValue("t").toFloat(),
+            values.getValue("r").toFloat(), values.getValue("b").toFloat(),
+        )
+        val bounds = call.argument<Map<String, Number>>("canvasBoundsPx")?.let(::toRect)
 
         overlay.configure(
             enabled = enabled,
-            stylusOnly = stylusOnly,
+            itemId = call.argument<String>("itemId"),
             tool = tool,
             colorArgb = colorLong.toInt(),
             strokeWidthPx = strokeWidthPx,
+            widthPt = call.argument<Number>("widthPt")?.toDouble() ?: 2.0,
             opacity = opacity,
-            exclusionRectsPx = rects,
+            canvasBoundsPx = bounds,
         )
         result.success(true)
     }

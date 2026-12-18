@@ -35,6 +35,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   final _searchCtrl = TextEditingController();
   final _tagFilterCtrl = TextEditingController();
   final _searchFocus = FocusNode();
+  final _listFocus = FocusNode();
 
   final Set<String> _expandedColIds = {};
   bool _libraryTreeExpanded = true;
@@ -59,6 +60,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   void _onVmUpdate() {
+    if (vm.searchText.isEmpty && _searchCtrl.text.isNotEmpty) {
+      _searchCtrl.clear();
+    }
     final msg = vm.statusMessage;
     if (msg != null && mounted) {
       vm.clearStatusMessage();
@@ -78,6 +82,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _searchCtrl.dispose();
     _tagFilterCtrl.dispose();
     _searchFocus.dispose();
+    _listFocus.dispose();
     super.dispose();
   }
 
@@ -102,7 +107,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 onAddByIdentifier: _showAddByIdentifierDialog,
                 onCreateBlank: vm.createBlankItem,
                 onImportBibtex: _showImportBibtexDialog,
-                onLoadDemo: _loadDemoAndOpen,
+                onCreateNote: _showNoteDialog,
+                onRenameNote: _showNoteDialog,
+                onDelete: _confirmDelete,
                 onAttachPdf: _pickAndAttachPdf,
                 syncAction: widget.mobileSyncAction,
                 onOpenSyncSettings: widget.onOpenSyncSettings,
@@ -274,6 +281,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   label: '最近阅读',
                   selected: vm.scope == LibraryScope.recent,
                   onTap: vm.setScopeRecent,
+                ),
+                _ZoteroTreeRow(
+                  depth: 1,
+                  icon: Icons.edit_note_rounded,
+                  iconColor: PasteColors.accent,
+                  label: '独立笔记',
+                  selected: vm.scope == LibraryScope.notes,
+                  onTap: vm.setScopeNotes,
                 ),
                 for (final node in vm.collectionTree)
                   _buildCollectionTreeBranch(node, 1),
@@ -473,6 +488,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
   // ===========================================================================
 
   Widget _buildCenterPane({required bool showVenueCol}) {
+    final selected = vm.selectedItem;
+    final trash = vm.scope == LibraryScope.trash;
     return Column(
       children: [
         // Zotero 42px Toolbar
@@ -491,13 +508,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 offset: const Offset(0, 36),
                 onSelected: (v) {
                   if (v == 'pdf') _pickAndImportPdf();
+                  if (v == 'note') _showNoteDialog();
                   if (v == 'blank') vm.createBlankItem();
                   if (v == 'bib_in') _showImportBibtexDialog();
                   if (v == 'zotero_sync') vm.syncZotero();
                   if (v == 'zotero') _pickAndImportZotero();
                   if (v == 'bib_out') _showExportBibtexDialog();
                   if (v == 'cloud_sync') widget.onOpenSyncSettings?.call();
-                  if (v == 'demo') _loadDemoAndOpen();
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(
@@ -506,6 +523,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     child: _MenuRow(
                       icon: Icons.picture_as_pdf_outlined,
                       label: '导入本地 PDF 文件…',
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'note',
+                    height: 36,
+                    child: _MenuRow(
+                      icon: Icons.edit_note_rounded,
+                      label: '新建独立笔记',
                     ),
                   ),
                   const PopupMenuItem(
@@ -561,15 +586,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ),
                   ],
-                  const PopupMenuDivider(height: 8),
-                  const PopupMenuItem(
-                    value: 'demo',
-                    height: 36,
-                    child: _MenuRow(
-                      icon: Icons.auto_awesome_outlined,
-                      label: '加载示例文献',
-                    ),
-                  ),
                 ],
                 child: const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 6, vertical: 5),
@@ -596,71 +612,104 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 tooltip: '通过标识符添加条目（DOI / arXiv ID / BibTeX）',
                 onTap: _showAddByIdentifierDialog,
               ),
-              // [📎] Attach PDF to selected item
-              _ZoteroIconButton(
-                icon: Icons.attach_file_rounded,
-                tooltip: '为当前选中条目关联本地 PDF',
-                onTap: vm.selectedItem != null
-                    ? () => _pickAndAttachPdf(vm.selectedItem!)
-                    : null,
-              ),
-              if (vm.selectedItem != null && vm.scope != LibraryScope.trash)
+              if (!trash && selected?.isStandaloneNote != true)
+                _ZoteroIconButton(
+                  icon: Icons.attach_file_rounded,
+                  tooltip: '为当前选中条目关联本地 PDF',
+                  onTap: selected == null
+                      ? null
+                      : () => _pickAndAttachPdf(selected),
+                ),
+              if (!trash && selected != null && selected.isStandaloneNote)
+                _ZoteroIconButton(
+                  icon: Icons.drive_file_rename_outline_rounded,
+                  tooltip: '重命名笔记',
+                  onTap: () => _showNoteDialog(selected),
+                ),
+              if (selected != null && !trash)
                 _ZoteroIconButton(
                   icon: Icons.open_in_new_rounded,
-                  tooltip: '在新标签页打开精读画布（或双击条目）',
-                  onTap: () => widget.onOpenCanvas(vm.selectedItem!),
+                  tooltip: selected.isStandaloneNote
+                      ? '打开笔记'
+                      : '在新标签页打开精读画布（或双击条目）',
+                  onTap: () => widget.onOpenCanvas(selected),
                 ),
-              const Spacer(),
+              if (trash)
+                _ZoteroIconButton(
+                  icon: Icons.restore_rounded,
+                  tooltip: '还原到文库',
+                  onTap: selected == null
+                      ? null
+                      : () => vm.restoreItem(selected.id),
+                ),
+              _ZoteroIconButton(
+                icon: trash
+                    ? Icons.delete_forever_outlined
+                    : Icons.delete_outline_rounded,
+                tooltip: trash ? '彻底删除' : '移入回收站',
+                onTap: selected == null ? null : () => _confirmDelete(selected),
+              ),
+              const SizedBox(width: 8),
               // Right-aligned Zotero Search Box (matching orange/blue focus style in screenshot)
-              SizedBox(
-                width: 300,
-                height: 32,
-                child: TextField(
-                  controller: _searchCtrl,
-                  focusNode: _searchFocus,
-                  onChanged: vm.setSearchText,
-                  style: const TextStyle(fontSize: 13.5, color: PasteColors.ink),
-                  decoration: InputDecoration(
-                    hintText: '所有字段、标签与笔记',
-                    hintStyle: const TextStyle(
-                      fontSize: 13.5,
-                      color: PasteColors.inkMuted,
-                    ),
-                    prefixIcon: const Icon(
-                      Icons.search_rounded,
-                      size: 17,
-                      color: PasteColors.inkMuted,
-                    ),
-                    prefixIconConstraints: const BoxConstraints(
-                      minWidth: 32,
-                      maxHeight: 28,
-                    ),
-                    suffixIcon: vm.searchText.isNotEmpty
-                        ? InkWell(
-                            onTap: () {
-                              _searchCtrl.clear();
-                              vm.setSearchText('');
-                            },
-                            child: const Icon(Icons.close, size: 16),
-                          )
-                        : null,
-                    suffixIconConstraints: const BoxConstraints(
-                      minWidth: 28,
-                      maxHeight: 28,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 0,
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(5),
-                      borderSide: const BorderSide(color: PasteColors.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(5),
-                      borderSide: const BorderSide(
-                        color: PasteColors.searchFocus,
-                        width: 1.5,
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: SizedBox(
+                    width: 300,
+                    height: 32,
+                    child: TextField(
+                      controller: _searchCtrl,
+                      focusNode: _searchFocus,
+                      onChanged: vm.setSearchText,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        color: PasteColors.ink,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: '所有字段、标签与笔记',
+                        hintStyle: const TextStyle(
+                          fontSize: 13.5,
+                          color: PasteColors.inkMuted,
+                        ),
+                        prefixIcon: const Icon(
+                          Icons.search_rounded,
+                          size: 17,
+                          color: PasteColors.inkMuted,
+                        ),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 32,
+                          maxHeight: 28,
+                        ),
+                        suffixIcon: vm.searchText.isNotEmpty
+                            ? InkWell(
+                                onTap: () {
+                                  _searchCtrl.clear();
+                                  vm.setSearchText('');
+                                },
+                                child: const Icon(Icons.close, size: 16),
+                              )
+                            : null,
+                        suffixIconConstraints: const BoxConstraints(
+                          minWidth: 28,
+                          maxHeight: 28,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 0,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(5),
+                          borderSide: const BorderSide(
+                            color: PasteColors.border,
+                          ),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(5),
+                          borderSide: const BorderSide(
+                            color: PasteColors.searchFocus,
+                            width: 1.5,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -687,25 +736,38 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
         // High-Density Zebra Data Table Body
         Expanded(
-          child: vm.items.isEmpty
-              ? _buildEmptyState()
-              : ListView.builder(
-                  itemCount: vm.items.length,
-                  itemBuilder: (context, index) {
-                    final item = vm.items[index];
-                    final isSelected = vm.selectedItem?.id == item.id;
-                    final isHovered = _hoveredItemId == item.id;
-                    final hits = vm.searchHitsByItem[item.id] ?? const [];
-                    return _buildTableRow(
-                      item: item,
-                      index: index,
-                      isSelected: isSelected,
-                      isHovered: isHovered,
-                      showVenueCol: showVenueCol,
-                      searchHits: hits,
-                    );
-                  },
-                ),
+          child: Focus(
+            focusNode: _listFocus,
+            onKeyEvent: (node, event) {
+              if (!node.hasPrimaryFocus ||
+                  selected == null ||
+                  event is! KeyDownEvent ||
+                  event.logicalKey != LogicalKeyboardKey.delete) {
+                return KeyEventResult.ignored;
+              }
+              _confirmDelete(selected);
+              return KeyEventResult.handled;
+            },
+            child: vm.items.isEmpty
+                ? _buildEmptyState()
+                : ListView.builder(
+                    itemCount: vm.items.length,
+                    itemBuilder: (context, index) {
+                      final item = vm.items[index];
+                      final isSelected = vm.selectedItem?.id == item.id;
+                      final isHovered = _hoveredItemId == item.id;
+                      final hits = vm.searchHitsByItem[item.id] ?? const [];
+                      return _buildTableRow(
+                        item: item,
+                        index: index,
+                        isSelected: isSelected,
+                        isHovered: isHovered,
+                        showVenueCol: showVenueCol,
+                        searchHits: hits,
+                      );
+                    },
+                  ),
+          ),
         ),
       ],
     );
@@ -815,13 +877,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
       },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => vm.selectItem(item.id),
+        onTap: () {
+          _listFocus.requestFocus();
+          vm.selectItem(item.id);
+        },
         onDoubleTap: () {
           if (vm.scope != LibraryScope.trash) {
             widget.onOpenCanvas(item);
           }
         },
         onSecondaryTapUp: (details) {
+          _listFocus.requestFocus();
           vm.selectItem(item.id);
           _showItemContextMenu(details.globalPosition, item);
         },
@@ -988,24 +1054,35 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ),
     );
 
+    if (item.deleted) return rowContent;
     // Drag onto any left-sidebar collection folder to add logical membership
+    final feedback = Material(
+      elevation: 4,
+      borderRadius: BorderRadius.circular(4),
+      color: PasteColors.accent,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        child: Text(
+          item.title.length > 34
+              ? '${item.title.substring(0, 34)}…'
+              : item.title,
+          style: const TextStyle(color: Colors.white, fontSize: 13.5),
+        ),
+      ),
+    );
+    if (Theme.of(context).platform == TargetPlatform.android ||
+        Theme.of(context).platform == TargetPlatform.iOS) {
+      return LongPressDraggable<String>(
+        data: item.id,
+        dragAnchorStrategy: pointerDragAnchorStrategy,
+        feedback: feedback,
+        child: rowContent,
+      );
+    }
     return Draggable<String>(
       data: item.id,
       dragAnchorStrategy: pointerDragAnchorStrategy,
-      feedback: Material(
-        elevation: 4,
-        borderRadius: BorderRadius.circular(4),
-        color: PasteColors.accent,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          child: Text(
-            item.title.length > 34
-                ? '${item.title.substring(0, 34)}…'
-                : item.title,
-            style: const TextStyle(color: Colors.white, fontSize: 13.5),
-          ),
-        ),
-      ),
+      feedback: feedback,
       child: rowContent,
     );
   }
@@ -1057,10 +1134,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     style: const TextStyle(fontSize: 13.5),
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: _loadDemoAndOpen,
-                  icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                  label: const Text('加载示例文献', style: TextStyle(fontSize: 13.5)),
+                OutlinedButton.icon(
+                  onPressed: _showNoteDialog,
+                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                  label: const Text('新建独立笔记', style: TextStyle(fontSize: 13.5)),
                 ),
               ],
             ),
@@ -1079,13 +1156,35 @@ class _LibraryScreenState extends State<LibraryScreen> {
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: const [
-        PopupMenuItem(value: 'new_col', height: 34, child: Text('新建分类…', style: TextStyle(fontSize: 13.5))),
-        PopupMenuItem(value: 'import_pdf', height: 34, child: Text('导入 PDF…', style: TextStyle(fontSize: 13.5))),
-        PopupMenuItem(value: 'zotero', height: 34, child: Text('选择 Zotero 目录…', style: TextStyle(fontSize: 13.5))),
-        PopupMenuItem(value: 'export_bib', height: 34, child: Text('导出 BibTeX…', style: TextStyle(fontSize: 13.5))),
+        PopupMenuItem(
+          value: 'new_col',
+          height: 34,
+          child: Text('新建分类…', style: TextStyle(fontSize: 13.5)),
+        ),
+        PopupMenuItem(
+          value: 'note',
+          height: 34,
+          child: Text('新建独立笔记', style: TextStyle(fontSize: 13.5)),
+        ),
+        PopupMenuItem(
+          value: 'import_pdf',
+          height: 34,
+          child: Text('导入 PDF…', style: TextStyle(fontSize: 13.5)),
+        ),
+        PopupMenuItem(
+          value: 'zotero',
+          height: 34,
+          child: Text('选择 Zotero 目录…', style: TextStyle(fontSize: 13.5)),
+        ),
+        PopupMenuItem(
+          value: 'export_bib',
+          height: 34,
+          child: Text('导出 BibTeX…', style: TextStyle(fontSize: 13.5)),
+        ),
       ],
     );
     if (action == 'new_col') await _showCreateCollectionDialog(parentId: null);
+    if (action == 'note') await _showNoteDialog();
     if (action == 'import_pdf') await _pickAndImportPdf();
     if (action == 'zotero') await _pickAndImportZotero();
     if (action == 'export_bib') await _showExportBibtexDialog();
@@ -1170,7 +1269,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ],
       );
       if (action == 'restore') await vm.restoreItem(item.id);
-      if (action == 'purge') await vm.permanentDeleteItem(item.id);
+      if (action == 'purge' && mounted) await _confirmDelete(item);
       return;
     }
 
@@ -1178,25 +1277,49 @@ class _LibraryScreenState extends State<LibraryScreen> {
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
-        const PopupMenuItem(value: 'open', height: 34, child: Text('在标签页中打开', style: TextStyle(fontSize: 13.5))),
-        const PopupMenuItem(value: 'inspect', height: 34, child: Text('查看/编辑条目详情', style: TextStyle(fontSize: 13.5))),
-        const PopupMenuItem(value: 'attach_pdf', height: 34, child: Text('关联本地 PDF 附件…', style: TextStyle(fontSize: 13.5))),
-        const PopupMenuItem(value: 'collections', height: 34, child: Text('归入分类（多归属）…', style: TextStyle(fontSize: 13.5))),
+        const PopupMenuItem(
+          value: 'open',
+          height: 34,
+          child: Text('在标签页中打开', style: TextStyle(fontSize: 13.5)),
+        ),
+        const PopupMenuItem(
+          value: 'inspect',
+          height: 34,
+          child: Text('查看/编辑条目详情', style: TextStyle(fontSize: 13.5)),
+        ),
+        if (item.isStandaloneNote)
+          const PopupMenuItem(
+            value: 'rename_note',
+            height: 34,
+            child: Text('重命名笔记'),
+          )
+        else
+          const PopupMenuItem(
+            value: 'attach_pdf',
+            height: 34,
+            child: Text('关联本地 PDF 附件…', style: TextStyle(fontSize: 13.5)),
+          ),
+        const PopupMenuItem(
+          value: 'collections',
+          height: 34,
+          child: Text('归入分类（多归属）…', style: TextStyle(fontSize: 13.5)),
+        ),
         const PopupMenuDivider(height: 6),
         PopupMenuItem(
           value: 'star',
           height: 34,
           child: Text(item.starred ? '取消星标' : '添加星标', style: const TextStyle(fontSize: 13.5)),
         ),
-        for (final st in ReadingStatus.values)
-          PopupMenuItem(
-            value: 'status:${st.name}',
-            height: 32,
-            child: Text(
-              '状态：${st.label}${item.readingStatus == st ? ' ✓' : ''}',
-              style: const TextStyle(fontSize: 13.5),
+        if (!item.isStandaloneNote)
+          for (final st in ReadingStatus.values)
+            PopupMenuItem(
+              value: 'status:${st.name}',
+              height: 32,
+              child: Text(
+                '状态：${st.label}${item.readingStatus == st ? ' ✓' : ''}',
+                style: const TextStyle(fontSize: 13.5),
+              ),
             ),
-          ),
         const PopupMenuDivider(height: 6),
         const PopupMenuItem(
           value: 'delete',
@@ -1205,13 +1328,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ),
       ],
     );
-    if (action == null) return;
+    if (action == null || !mounted) return;
     if (action == 'open') {
       widget.onOpenCanvas(item);
     } else if (action == 'inspect') {
       vm.toggleInspector(true);
     } else if (action == 'attach_pdf') {
       await _pickAndAttachPdf(item);
+    } else if (action == 'rename_note') {
+      await _showNoteDialog(item);
     } else if (action == 'collections') {
       await _showAssignCollectionsDialog(item);
     } else if (action == 'star') {
@@ -1220,7 +1345,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final st = ReadingStatus.fromWire(action.substring('status:'.length));
       await vm.setItemReadingStatus(item.id, st);
     } else if (action == 'delete') {
-      await vm.deleteItem(item.id);
+      await _confirmDelete(item);
     }
   }
 
@@ -1317,10 +1442,110 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  Future<void> _loadDemoAndOpen() async {
-    final demo = await vm.seedDemoWorkspace();
-    if (demo != null && mounted) {
-      widget.onOpenCanvas(demo);
+  Future<void> _showNoteDialog([LiteratureItem? existing]) async {
+    var title = existing?.title ?? '';
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(existing == null ? '新建独立笔记' : '重命名笔记'),
+        content: SizedBox(
+          width: 360,
+          child: TextFormField(
+            initialValue: title,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration(
+              labelText: '笔记标题',
+              hintText: '未命名笔记',
+            ),
+            onChanged: (text) => title = text,
+            onFieldSubmitted: (text) => Navigator.pop(ctx, text.trim()),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, title.trim()),
+            child: Text(existing == null ? '创建' : '保存'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || name == null) return;
+    try {
+      if (existing != null) {
+        if (name.isNotEmpty && name != existing.title) {
+          await vm.saveItem(existing.copyWith(title: name));
+        }
+        return;
+      }
+      final note = await vm.createStandaloneNote(name);
+      if (!mounted) return;
+      widget.onOpenCanvas(note);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存笔记失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _confirmDelete(LiteratureItem item) async {
+    final permanent = item.deleted;
+    final action = permanent ? '彻底删除' : '移入回收站';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(permanent ? '彻底删除此条目？' : '将条目移入回收站？'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              item.title,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 10),
+            Text(permanent ? '删除后将无法从回收站还原。' : '画布内容会保留，可在回收站中还原。'),
+            if (permanent && item.extraBibtex.contains('zotero_key:')) ...[
+              const SizedBox(height: 8),
+              const Text('Zotero 原库中的文献会保留，后续同步将跳过这条文献。'),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: PasteColors.crimson),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(action),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    try {
+      if (permanent) {
+        // A sync may have restored the item while the dialog was open.
+        if (!vm.trashedItems.any((i) => i.id == item.id)) return;
+        await vm.permanentDeleteItem(item.id);
+      } else {
+        await vm.deleteItem(item.id);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除失败：$e')));
+      }
     }
   }
 
@@ -1337,6 +1562,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _pickAndAttachPdf(LiteratureItem item) async {
+    if (item.deleted || item.isStandaloneNote) return;
     final file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
@@ -1735,7 +1961,7 @@ class _MenuRow extends StatelessWidget {
       children: [
         Icon(icon, size: 18, color: PasteColors.inkMuted),
         const SizedBox(width: 9),
-        Text(label, style: const TextStyle(fontSize: 13.5)),
+        Flexible(child: Text(label, style: const TextStyle(fontSize: 13.5))),
       ],
     );
   }
@@ -1882,6 +2108,7 @@ class _ZoteroItemInspector extends StatefulWidget {
 class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
   int _tabIndex = 0; // 0: 信息, 1: 分类与标签, 2: 相关
   String? _boundItemId;
+  String? _boundTitle;
   final _titleCtrl = TextEditingController();
   final _authorsCtrl = TextEditingController();
   final _citekeyCtrl = TextEditingController();
@@ -1892,8 +2119,15 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
   final _abstractCtrl = TextEditingController();
 
   void _sync(LiteratureItem item) {
-    if (_boundItemId == item.id) return;
+    if (_boundItemId == item.id) {
+      if (item.isStandaloneNote && _boundTitle != item.title) {
+        _titleCtrl.text = item.title;
+        _boundTitle = item.title;
+      }
+      return;
+    }
     _boundItemId = item.id;
+    _boundTitle = item.title;
     _titleCtrl.text = item.title;
     _authorsCtrl.text = item.authors.map((a) => a.displayName).join(', ');
     _citekeyCtrl.text = item.citekey;
@@ -1921,6 +2155,7 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
   }
 
   void _autoSave(LiteratureItem item) {
+    if (item.deleted || item.id != _boundItemId) return;
     final updated = item.copyWith(
       title: _titleCtrl.text.trim().isEmpty ? item.title : _titleCtrl.text.trim(),
       authors: _parseAuthors(_authorsCtrl.text),
@@ -1958,6 +2193,9 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
         ),
       );
     }
+    if (item.deleted) {
+      return const Center(child: Text('还原条目后可查看和编辑详情'));
+    }
     _sync(item);
 
     return Column(
@@ -1991,7 +2229,7 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
               _ZoteroIconButton(
                 icon: Icons.open_in_new_rounded,
                 size: 18,
-                tooltip: '打开精读画布',
+                tooltip: item.isStandaloneNote ? '打开笔记' : '打开精读画布',
                 onTap: () => widget.onOpenCanvas(item),
               ),
             ],
@@ -2009,6 +2247,20 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
   }
 
   Widget _buildInfoTab(LiteratureItem item) {
+    if (item.isStandaloneNote) {
+      return ListView(
+        padding: const EdgeInsets.all(10),
+        children: [
+          const _KvRow(label: '条目类型', child: Text('独立笔记')),
+          _KvTextField(
+            label: '标题',
+            controller: _titleCtrl,
+            maxLines: 3,
+            onCommit: () => _autoSave(item),
+          ),
+        ],
+      );
+    }
     return ListView(
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 14),
       children: [
@@ -2021,7 +2273,8 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
               style: const TextStyle(fontSize: 13.5, color: PasteColors.ink),
               items: [
                 for (final t in ItemType.values)
-                  DropdownMenuItem(value: t, child: Text(t.label)),
+                  if (t != ItemType.note)
+                    DropdownMenuItem(value: t, child: Text(t.label)),
               ],
               onChanged: (v) {
                 if (v != null) {

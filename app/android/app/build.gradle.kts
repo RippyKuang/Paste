@@ -5,6 +5,7 @@ plugins {
 }
 
 android {
+    sourceSets.getByName("main").res.srcDir("../../branding")
     namespace = "dev.paste.paste_app"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion

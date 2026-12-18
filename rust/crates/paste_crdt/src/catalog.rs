@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, TreeID, TreeParentId, VersionVector};
 use paste_model::{
     Author, Collection, DocLink, FilterQuery, Item, ItemType, ReadingStatus, SmartFilter, Tag,
-    now_ms,
+    now_ms, zotero_keys,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -319,9 +319,24 @@ impl CatalogCrdt {
 
     pub fn hard_delete_item(&self, item_id: &str) -> Result<()> {
         let items = self.doc.get_map("items");
+        // The next startup import still sees the original Zotero record. Keep
+        // only its source keys so it cannot recreate a purged item on sync.
+        if let Some(LoroValue::Map(entry)) = items.get(item_id).map(|v| v.get_deep_value()) {
+            let extra = val_str(entry.get("extraBibtex")).unwrap_or_default();
+            for key in zotero_keys(&extra) {
+                self.doc.get_map("purged_zotero_keys").insert(key, true)?;
+            }
+        }
         items.delete(item_id)?;
         self.doc.commit();
         Ok(())
+    }
+
+    pub fn purged_zotero_keys(&self) -> HashSet<String> {
+        match self.doc.get_map("purged_zotero_keys").get_deep_value() {
+            LoroValue::Map(keys) => keys.keys().cloned().collect(),
+            _ => HashSet::new(),
+        }
     }
 
     // ---- Many-to-Many Collection Memberships ("一文多归属") ----

@@ -9,6 +9,7 @@ import '../../../../domain/models/library_models.dart';
 enum LibraryScope {
   all,
   recent,
+  notes,
   starred,
   unfiled,
   trash,
@@ -20,10 +21,13 @@ enum LibraryScope {
 enum LibrarySortField { title, creator, year, venue, status, dateAdded }
 
 class LibraryViewModel extends ChangeNotifier {
-  LibraryViewModel({required LibraryRepository repository})
-    : _repo = repository;
+  LibraryViewModel({
+    required LibraryRepository repository,
+    this.onCatalogReloaded,
+  }) : _repo = repository;
 
   final LibraryRepository _repo;
+  final ValueChanged<List<LiteratureItem>>? onCatalogReloaded;
 
   List<CollectionTreeNode> _collectionTree = const [];
   List<CollectionTreeNode> get collectionTree => _collectionTree;
@@ -86,12 +90,6 @@ class LibraryViewModel extends ChangeNotifier {
   LiteratureItem? get selectedItem {
     if (_selectedItemId == null) return null;
     for (final i in _items) {
-      if (i.id == _selectedItemId) return i;
-    }
-    for (final i in _allItems) {
-      if (i.id == _selectedItemId) return i;
-    }
-    for (final i in _trashedItems) {
       if (i.id == _selectedItemId) return i;
     }
     return null;
@@ -158,6 +156,7 @@ class LibraryViewModel extends ChangeNotifier {
     if (_selectedItemId != null) {
       _selectedItemLinks = await _repo.getItemLinks(_selectedItemId!);
     }
+    onCatalogReloaded?.call(_allItems);
   }
 
   /// Refresh library state cleanly after background cloud sync merges remote CRDT ops
@@ -241,18 +240,19 @@ class LibraryViewModel extends ChangeNotifier {
     } else {
       final filter = buildActiveFilter();
       final queried = await _repo.queryItems(filter);
-      _items = _sortItems(queried);
+      _items = _sortItems(switch (_scope) {
+        LibraryScope.notes => queried.where((i) => i.isStandaloneNote),
+        LibraryScope.status => queried.where((i) => !i.isStandaloneNote),
+        _ => queried,
+      });
       await _updateSearchHits();
     }
 
+    // A toolbar action must never operate on a hidden row from another view.
     if (_selectedItemId != null &&
-        !_items.any((i) => i.id == _selectedItemId) &&
-        _scope != LibraryScope.trash) {
-      // Keep selection if still exists in vault, otherwise clear if list empty
-      if (_items.isEmpty) {
-        _selectedItemId = null;
-        _selectedItemLinks = const ItemLinks();
-      }
+        !_items.any((i) => i.id == _selectedItemId)) {
+      _selectedItemId = null;
+      _selectedItemLinks = const ItemLinks();
     }
   }
 
@@ -269,16 +269,17 @@ class LibraryViewModel extends ChangeNotifier {
     }
   }
 
-  List<LiteratureItem> _sortItems(List<LiteratureItem> input) {
+  List<LiteratureItem> _sortItems(Iterable<LiteratureItem> input) {
     final list = List<LiteratureItem>.from(input);
     list.sort((a, b) {
       final cmp = switch (_sortField) {
         LibrarySortField.title => a.title.toLowerCase().compareTo(
           b.title.toLowerCase(),
         ),
-        LibrarySortField.creator => a.zoteroCreatorDisplay
-            .toLowerCase()
-            .compareTo(b.zoteroCreatorDisplay.toLowerCase()),
+        LibrarySortField.creator =>
+          a.zoteroCreatorDisplay.toLowerCase().compareTo(
+            b.zoteroCreatorDisplay.toLowerCase(),
+          ),
         LibrarySortField.year => (a.year ?? -9999).compareTo(b.year ?? -9999),
         LibrarySortField.venue => a.venue.toLowerCase().compareTo(
           b.venue.toLowerCase(),
@@ -299,7 +300,8 @@ class LibraryViewModel extends ChangeNotifier {
       _sortAscending = !_sortAscending;
     } else {
       _sortField = field;
-      _sortAscending = field == LibrarySortField.title ||
+      _sortAscending =
+          field == LibrarySortField.title ||
           field == LibrarySortField.creator ||
           field == LibrarySortField.venue;
     }
@@ -312,40 +314,15 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setScopeAll() {
-    _scope = LibraryScope.all;
-    _activeCollectionId = null;
-    _activeStatus = null;
-    _activeSmartFilter = null;
-    _refreshQuery();
-  }
+  void setScopeAll() => _setLibraryScope(LibraryScope.all);
+  void setScopeRecent() => _setLibraryScope(LibraryScope.recent);
+  void setScopeNotes() => _setLibraryScope(LibraryScope.notes);
+  void setScopeStarred() => _setLibraryScope(LibraryScope.starred);
+  void setScopeUnfiled() => _setLibraryScope(LibraryScope.unfiled);
+  void setScopeTrash() => _setLibraryScope(LibraryScope.trash);
 
-  void setScopeRecent() {
-    _scope = LibraryScope.recent;
-    _activeCollectionId = null;
-    _activeStatus = null;
-    _activeSmartFilter = null;
-    _refreshQuery();
-  }
-
-  void setScopeStarred() {
-    _scope = LibraryScope.starred;
-    _activeCollectionId = null;
-    _activeStatus = null;
-    _activeSmartFilter = null;
-    _refreshQuery();
-  }
-
-  void setScopeUnfiled() {
-    _scope = LibraryScope.unfiled;
-    _activeCollectionId = null;
-    _activeStatus = null;
-    _activeSmartFilter = null;
-    _refreshQuery();
-  }
-
-  void setScopeTrash() {
-    _scope = LibraryScope.trash;
+  void _setLibraryScope(LibraryScope scope) {
+    _scope = scope;
     _activeCollectionId = null;
     _activeStatus = null;
     _activeSmartFilter = null;
@@ -477,6 +454,7 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   Future<void> saveItem(LiteratureItem item, {bool silent = false}) async {
+    if (item.deleted || !_allItems.any((i) => i.id == item.id)) return;
     await _repo.upsertItem(item);
     await _reloadAll();
     if (!silent) {
@@ -484,6 +462,26 @@ class LibraryViewModel extends ChangeNotifier {
     } else {
       notifyListeners();
     }
+  }
+
+  void _selectCreatedItem(LiteratureItem item) {
+    _selectedItemId = item.id;
+    if (!item.isStandaloneNote &&
+        _scope != LibraryScope.notes &&
+        _scope != LibraryScope.trash) {
+      return;
+    }
+    // Keep the collection or notes list when it includes the new item.
+    if (!item.isStandaloneNote || _scope != LibraryScope.notes) {
+      _scope = _activeCollectionId == null
+          ? LibraryScope.all
+          : LibraryScope.collection;
+    }
+    _activeStatus = null;
+    _activeSmartFilter = null;
+    _selectedTagIds.clear();
+    _searchDebounce?.cancel();
+    _searchText = '';
   }
 
   Future<LiteratureItem> createBlankItem({
@@ -498,14 +496,31 @@ class LibraryViewModel extends ChangeNotifier {
         id: '',
         title: title,
         itemType: itemType,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
         collectionIds: cols,
       ),
     );
-    _selectedItemId = created.id;
-    _showInspector = true;
+    _selectCreatedItem(created);
+    if (!created.isStandaloneNote) _showInspector = true;
     await _reloadAll();
-    _flash('已新建条目');
+    if (created.isStandaloneNote) {
+      notifyListeners();
+    } else {
+      _flash('已新建条目');
+    }
     return created;
+  }
+
+  Future<LiteratureItem> createStandaloneNote(String title) {
+    var name = title.trim();
+    if (name.isEmpty) {
+      final used = _allItems.map((item) => item.title).toSet();
+      name = '未命名笔记';
+      for (var n = 2; used.contains(name); n++) {
+        name = '未命名笔记 $n';
+      }
+    }
+    return createBlankItem(title: name, itemType: ItemType.note);
   }
 
   Future<void> deleteItem(String itemId) async {
@@ -555,7 +570,7 @@ class LibraryViewModel extends ChangeNotifier {
         collectionIds: cols,
       );
       if (added.isNotEmpty) {
-        _selectedItemId = added.first.id;
+        _selectCreatedItem(added.first);
       }
       await _reloadAll();
       _flash('已通过标识符导入 ${added.length} 条文献');
@@ -647,7 +662,7 @@ class LibraryViewModel extends ChangeNotifier {
         collectionIds: cols,
         fetchOnline: fetchOnline,
       );
-      _selectedItemId = item.id;
+      _selectCreatedItem(item);
       await _reloadAll();
       _flash('已导入：${item.title}');
       return item;
@@ -698,6 +713,7 @@ class LibraryViewModel extends ChangeNotifier {
           ? [_activeCollectionId!]
           : <String>[];
       final imported = await _repo.importBibtex(bibtex, collectionIds: cols);
+      if (imported.isNotEmpty) _selectCreatedItem(imported.first);
       await _reloadAll();
       _flash('已导入 ${imported.length} 条 BibTeX 文献');
     } catch (e) {
@@ -757,24 +773,6 @@ class LibraryViewModel extends ChangeNotifier {
 
   Future<void> importZoteroDirectory(String dirPath) =>
       syncZotero(customDir: dirPath, autoTriggered: false);
-
-  Future<LiteratureItem?> seedDemoWorkspace() async {
-    _isLoading = true;
-    notifyListeners();
-    try {
-      final demo = await _repo.seedDemoWorkspace();
-      _selectedItemId = demo.id;
-      await _reloadAll();
-      _flash('已加载示例文献');
-      return demo;
-    } catch (e) {
-      _flash('示例生成失败：$e');
-      return null;
-    } finally {
-      _isLoading = false;
-      notifyListeners();
-    }
-  }
 
   String? resolvePdfPath(LiteratureItem item) =>
       _repo.resolvePdfPath(item.pdfSha256);

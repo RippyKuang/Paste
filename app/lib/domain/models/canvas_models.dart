@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+enum FingerAction { erase, pan, useTool }
+
 class RectPt {
   const RectPt({
     required this.x,
@@ -248,16 +250,48 @@ class PdfPageMetrics {
   final double heightPt;
 }
 
-class PageLayout {
-  const PageLayout({
-    required this.pageIndex,
-    required this.pdfWorldRect,
-    required this.sheetWorldRect,
+enum PageAction { insertBefore, insertAfter, delete }
+
+class CanvasPage {
+  const CanvasPage({
+    required this.id,
+    required this.sourceIndex,
+    required this.isBlank,
   });
 
-  final int pageIndex;
+  final String id;
+  final int sourceIndex;
+  final bool isBlank;
+
+  factory CanvasPage.fromJson(Map<String, dynamic> json) => CanvasPage(
+    id: json['id'] as String,
+    sourceIndex: json['sourceIndex'] as int,
+    isBlank: json['isBlank'] as bool,
+  );
+}
+
+class PageLayout {
+  const PageLayout({
+    required this.id,
+    required this.pageIndex,
+    this.pdfIndex,
+    RectPt? pdfWorldRect,
+    required this.sheetWorldRect,
+  }) : pdfWorldRect = pdfWorldRect ?? sheetWorldRect;
+
+  final String id;
+  final int pageIndex; // Visible position, shared by all annotation models.
+  final int? pdfIndex; // Original PDFium index. Blank sheets have none.
+  bool get hasPdf => pdfIndex != null;
+  // Blank sheets use their top-left corner as the annotation origin.
   final RectPt pdfWorldRect;
   final RectPt sheetWorldRect;
+
+  /// Annotations are stored relative to the PDF origin. Negative coordinates
+  /// in the left and top margins are still on the sheet.
+  ui.Rect get localSheetRect => sheetWorldRect.toUiRect().shift(
+    ui.Offset(-pdfWorldRect.x, -pdfWorldRect.y),
+  );
 }
 
 class DocumentLayout {
@@ -265,16 +299,52 @@ class DocumentLayout {
     required this.pages,
     required this.worldWidthPt,
     required this.worldHeightPt,
+    this.isInfinite = false,
   });
 
   final List<PageLayout> pages;
   final double worldWidthPt;
   final double worldHeightPt;
+  final bool isInfinite;
+
+  ui.Rect? localBounds(int pageIndex) {
+    if (isInfinite || pageIndex < 0 || pageIndex >= pages.length) return null;
+    return pages[pageIndex].localSheetRect;
+  }
+
+  /// Standalone ink, text and images share one origin at (0, 0). Resizing
+  /// the paper never moves existing content or adds a PDF margin.
+  factory DocumentLayout.standalone(
+    SheetConfig config, {
+    List<CanvasPage> order = const [],
+  }) {
+    final count = math.max(1, order.length);
+    final step = config.customHeightPt + config.pageGapPt;
+    return DocumentLayout(
+      isInfinite: config.sizeMode == CanvasSizeMode.infinite,
+      pages: [
+        for (var i = 0; i < count; i++)
+          PageLayout(
+            id: order.isEmpty ? 'source:0' : order[i].id,
+            pageIndex: i,
+            sheetWorldRect: RectPt(
+              x: 0,
+              y: i * step,
+              w: config.customWidthPt,
+              h: config.customHeightPt,
+            ),
+          ),
+      ],
+      worldWidthPt: config.customWidthPt,
+      worldHeightPt: config.customHeightPt + (count - 1) * step,
+    );
+  }
 
   static DocumentLayout compute(
     List<PdfPageMetrics> metrics,
-    SheetConfig config,
-  ) {
+    SheetConfig config, {
+    List<CanvasPage> order = const [],
+  }) {
     final dims = <(double sheetW, double sheetH, double left, double top)>[];
     var maxSheetW = 0.0;
     for (final m in metrics) {
@@ -301,20 +371,29 @@ class DocumentLayout {
     final pages = <PageLayout>[];
     var cursorY = config.pageGapPt;
 
-    for (var i = 0; i < metrics.length; i++) {
-      final m = metrics[i];
-      final (sheetW, sheetH, left, top) = dims[i];
+    final count = order.isEmpty ? metrics.length : order.length;
+    for (var i = 0; i < count && metrics.isNotEmpty; i++) {
+      final entry = order.isEmpty ? null : order[i];
+      final source = entry?.sourceIndex ?? i;
+      final template = math.min(source, metrics.length - 1);
+      final m = metrics[template];
+      final (sheetW, sheetH, left, top) = dims[template];
       final sheetX = (maxSheetW - sheetW) * 0.5;
       final sheetRect = RectPt(x: sheetX, y: cursorY, w: sheetW, h: sheetH);
-      final pdfRect = RectPt(
-        x: sheetX + left,
-        y: cursorY + top,
-        w: m.widthPt,
-        h: m.heightPt,
-      );
+      final blank = entry?.isBlank ?? false;
+      final pdfRect = blank
+          ? null
+          : RectPt(
+              x: sheetX + left,
+              y: cursorY + top,
+              w: m.widthPt,
+              h: m.heightPt,
+            );
       pages.add(
         PageLayout(
-          pageIndex: m.pageIndex,
+          id: entry?.id ?? 'source:$i',
+          pageIndex: i,
+          pdfIndex: blank ? null : source,
           pdfWorldRect: pdfRect,
           sheetWorldRect: sheetRect,
         ),
@@ -323,6 +402,7 @@ class DocumentLayout {
     }
 
     return DocumentLayout(
+      isInfinite: config.sizeMode == CanvasSizeMode.infinite,
       pages: pages,
       worldWidthPt: maxSheetW,
       worldHeightPt: cursorY,
@@ -337,16 +417,24 @@ class DocumentLayout {
 
   ({int pageIndex, double localX, double localY})? worldToPageLocal(
     double worldX,
-    double worldY,
-  ) {
+    double worldY, {
+    bool nearest = false,
+  }) {
     if (pages.isEmpty) return null;
     PageLayout? match;
     for (final p in pages) {
-      if (worldY >= p.sheetWorldRect.y && worldY <= p.sheetWorldRect.maxY) {
+      final sheet = p.sheetWorldRect;
+      if (worldY >= sheet.y &&
+          worldY <= sheet.maxY &&
+          (isInfinite ||
+              nearest ||
+              (worldX >= sheet.x && worldX <= sheet.maxX))) {
         match = p;
         break;
       }
     }
+    // Navigation may need a page in a gap. A pen or note drop must hit paper.
+    if (match == null && !isInfinite && !nearest) return null;
     match ??= pages.reduce((a, b) {
       final da = (a.sheetWorldRect.center.dy - worldY).abs();
       final db = (b.sheetWorldRect.center.dy - worldY).abs();
@@ -434,7 +522,16 @@ class StrokeTransform {
   Map<String, dynamic> toJson() => {'dx': dx, 'dy': dy, 'sx': sx, 'sy': sy};
 }
 
-class StrokeModel {
+/// An immutable, page-local object that can participate in a canvas edit.
+sealed class CanvasElement {
+  String get id;
+  int get pageIndex;
+  int get createdAt;
+  int get zIndex;
+  CanvasElement copyWith({int? pageIndex});
+}
+
+class StrokeModel implements CanvasElement {
   const StrokeModel({
     required this.id,
     required this.pageIndex,
@@ -449,7 +546,9 @@ class StrokeModel {
     this.createdAt = 0,
   });
 
+  @override
   final String id;
+  @override
   final int pageIndex;
   final StrokeTool tool;
   final int colorArgb;
@@ -458,9 +557,12 @@ class StrokeModel {
   final List<StrokePoint> points;
   final RectPt bbox;
   final StrokeTransform transform;
+  @override
   final int zIndex;
+  @override
   final int createdAt;
 
+  @override
   StrokeModel copyWith({
     String? id,
     int? pageIndex,
@@ -535,24 +637,48 @@ class StrokeModel {
   };
 }
 
-class HighlightModel {
+class HighlightModel implements CanvasElement {
+  static const defaultColor = 0x66FFFF00;
+
   const HighlightModel({
     required this.id,
     required this.pageIndex,
     required this.rects,
     required this.selectedText,
-    this.colorArgb = 0x66FDE047,
+    this.colorArgb = defaultColor,
     this.linkedNoteId,
     this.createdAt = 0,
   });
 
+  @override
   final String id;
+  @override
   final int pageIndex;
   final List<RectPt> rects;
   final String selectedText;
   final int colorArgb;
   final String? linkedNoteId;
+  @override
   final int createdAt;
+
+  @override
+  int get zIndex => 0;
+
+  @override
+  HighlightModel copyWith({
+    int? pageIndex,
+    int? colorArgb,
+    String? linkedNoteId,
+    bool clearLink = false,
+  }) => HighlightModel(
+    id: id,
+    pageIndex: pageIndex ?? this.pageIndex,
+    rects: rects,
+    selectedText: selectedText,
+    colorArgb: colorArgb ?? this.colorArgb,
+    linkedNoteId: clearLink ? null : linkedNoteId ?? this.linkedNoteId,
+    createdAt: createdAt,
+  );
 
   factory HighlightModel.fromJson(Map<String, dynamic> json) => HighlightModel(
     id: json['id'] as String,
@@ -561,7 +687,7 @@ class HighlightModel {
         .map((e) => RectPt.fromJson(e as Map<String, dynamic>))
         .toList(),
     selectedText: (json['selectedText'] as String?) ?? '',
-    colorArgb: (json['colorArgb'] as num?)?.toInt() ?? 0x66FDE047,
+    colorArgb: (json['colorArgb'] as num?)?.toInt() ?? defaultColor,
     linkedNoteId: json['linkedNoteId'] as String?,
     createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
   );
@@ -686,7 +812,7 @@ class NoteStyle {
   };
 }
 
-class NoteBlockModel {
+class NoteBlockModel implements CanvasElement {
   const NoteBlockModel({
     required this.id,
     required this.format,
@@ -697,15 +823,24 @@ class NoteBlockModel {
     this.updatedAt = 0,
   });
 
+  @override
   final String id;
   final NoteFormat format;
   final SpatialAnchor anchor;
   final String content;
   final NoteStyle style;
+  @override
   final int createdAt;
   final int updatedAt;
 
+  @override
+  int get pageIndex => anchor.pageIndex;
+  @override
+  int get zIndex => style.zIndex;
+
+  @override
   NoteBlockModel copyWith({
+    int? pageIndex,
     String? id,
     NoteFormat? format,
     SpatialAnchor? anchor,
@@ -716,7 +851,9 @@ class NoteBlockModel {
   }) => NoteBlockModel(
     id: id ?? this.id,
     format: format ?? this.format,
-    anchor: anchor ?? this.anchor,
+    anchor: pageIndex == null
+        ? anchor ?? this.anchor
+        : (anchor ?? this.anchor).copyWith(pageIndex: pageIndex),
     content: content ?? this.content,
     style: style ?? this.style,
     createdAt: createdAt ?? this.createdAt,
@@ -746,7 +883,7 @@ class NoteBlockModel {
   };
 }
 
-class ImageBlockModel {
+class ImageBlockModel implements CanvasElement {
   const ImageBlockModel({
     required this.id,
     required this.imgSha256,
@@ -764,9 +901,11 @@ class ImageBlockModel {
     this.createdAt = 0,
   });
 
+  @override
   final String id;
   final String imgSha256;
   final String ext;
+  @override
   final int pageIndex;
   final double xPt;
   final double yPt;
@@ -776,10 +915,14 @@ class ImageBlockModel {
   final String caption;
   final RectPt? targetRect;
   final bool showConnector;
+  @override
   final int zIndex;
+  @override
   final int createdAt;
 
+  @override
   ImageBlockModel copyWith({
+    int? pageIndex,
     double? xPt,
     double? yPt,
     double? widthPt,
@@ -791,7 +934,7 @@ class ImageBlockModel {
     id: id,
     imgSha256: imgSha256,
     ext: ext,
-    pageIndex: pageIndex,
+    pageIndex: pageIndex ?? this.pageIndex,
     xPt: xPt ?? this.xPt,
     yPt: yPt ?? this.yPt,
     widthPt: widthPt ?? this.widthPt,
@@ -846,6 +989,7 @@ class CanvasStateModel {
   const CanvasStateModel({
     required this.itemId,
     this.sheetConfig = const SheetConfig(),
+    this.pages = const [],
     this.preamble = '',
     this.strokes = const [],
     this.highlights = const [],
@@ -855,6 +999,7 @@ class CanvasStateModel {
 
   final String itemId;
   final SheetConfig sheetConfig;
+  final List<CanvasPage> pages;
   final String preamble;
   final List<StrokeModel> strokes;
   final List<HighlightModel> highlights;
@@ -871,6 +1016,7 @@ class CanvasStateModel {
   }) => CanvasStateModel(
     itemId: itemId,
     sheetConfig: sheetConfig ?? this.sheetConfig,
+    pages: pages,
     preamble: preamble ?? this.preamble,
     strokes: strokes ?? this.strokes,
     highlights: highlights ?? this.highlights,
@@ -881,6 +1027,9 @@ class CanvasStateModel {
   factory CanvasStateModel.fromJson(Map<String, dynamic> json) =>
       CanvasStateModel(
         itemId: json['itemId'] as String,
+        pages: ((json['pages'] as List<dynamic>?) ?? const [])
+            .map((e) => CanvasPage.fromJson(e as Map<String, dynamic>))
+            .toList(),
         sheetConfig: json['sheetConfig'] != null
             ? SheetConfig.fromJson(json['sheetConfig'] as Map<String, dynamic>)
             : const SheetConfig(),

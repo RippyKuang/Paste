@@ -61,6 +61,7 @@ pub fn export_bibtex(items: &[Item]) -> String {
     let mut out = String::new();
     for item in items {
         let ty = match item.item_type {
+            ItemType::Note => continue,
             ItemType::Article => "article",
             ItemType::Inproceedings => "inproceedings",
             ItemType::Book => "book",

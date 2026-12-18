@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use paste_model::{Author, Item, ItemType, Tag, new_id};
+use paste_model::{Author, Item, ItemType, Tag, new_id, zotero_keys};
 use paste_store::PasteVault;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -393,23 +393,8 @@ fn resolve_attachment_pdf_path(
     None
 }
 
-fn extract_zotero_key(extra_bibtex: &str) -> Option<String> {
-    for line in extra_bibtex.lines() {
-        if let Some(k) = line.trim().strip_prefix("zotero_key:") {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn ensure_zotero_key_in_extra(extra_bibtex: &str, key: &str) -> String {
-    if key.trim().is_empty() {
-        return extra_bibtex.to_string();
-    }
-    if extract_zotero_key(extra_bibtex).as_deref() == Some(key) {
+    if key.trim().is_empty() || zotero_keys(extra_bibtex).any(|k| k == key) {
         return extra_bibtex.to_string();
     }
     if extra_bibtex.trim().is_empty() {
@@ -813,21 +798,23 @@ fn run_zotero_migration(
 
         // 5c. Pre-index existing items for fast idempotent matching
         let mut existing_items = catalog.list_items()?;
-        let mut deleted_zotero_keys: HashSet<String> = HashSet::new();
+        let mut deleted_zotero_keys = catalog.purged_zotero_keys();
         let mut by_zotero_key: HashMap<String, usize> = HashMap::new();
         let mut by_doi: HashMap<String, usize> = HashMap::new();
         let mut by_title_year: HashMap<(String, Option<i32>), usize> = HashMap::new();
 
         for (idx, it) in existing_items.iter().enumerate() {
-            let zkey = extract_zotero_key(&it.extra_bibtex);
-            if it.deleted {
-                if let Some(zk) = zkey {
-                    deleted_zotero_keys.insert(zk);
-                }
+            // A paper with the same title must not take over a standalone canvas.
+            if it.item_type == ItemType::Note {
                 continue;
             }
-            if let Some(zk) = zkey {
-                by_zotero_key.insert(zk, idx);
+            let keys = zotero_keys(&it.extra_bibtex);
+            if it.deleted {
+                deleted_zotero_keys.extend(keys.map(str::to_owned));
+                continue;
+            }
+            for key in keys {
+                by_zotero_key.insert(key.to_owned(), idx);
             }
             if let Some(ref doi) = it.doi {
                 let norm = doi.trim().to_lowercase();
@@ -1107,6 +1094,10 @@ user_pref("extensions.zotero.baseAttachmentPath", "/home/kuang/Papers\\PDFs");
         drop(zdb);
 
         let vault = PasteVault::open(dir.path().join("paste_vault")).unwrap();
+        let mut note = Item::new(new_id(), "Attention Is All You Need".into());
+        note.item_type = ItemType::Note;
+        note.year = Some(2017);
+        let note = vault.upsert_item(note).unwrap();
         let summary = import_zotero_data_dir_with_base(&vault, &zdir, None).unwrap();
         assert_eq!(summary.collections_imported, 3);
         assert_eq!(summary.items_imported, 1);
@@ -1116,10 +1107,33 @@ user_pref("extensions.zotero.baseAttachmentPath", "/home/kuang/Papers\\PDFs");
         let tree = vault.get_collection_tree().unwrap();
         assert_eq!(tree.len(), 2);
         let items = vault.list_all_items().unwrap();
-        assert_eq!(items[0].title, "Attention Is All You Need");
-        assert_eq!(items[0].collection_ids.len(), 2);
-        assert_eq!(items[0].tag_ids.len(), 1);
-        assert!(items[0].pdf_sha256.is_some());
+        assert_eq!(items.len(), 2);
+        let paper = items.iter().find(|it| it.id != note.id).unwrap();
+        assert_eq!(paper.title, note.title);
+        assert_eq!(paper.collection_ids.len(), 2);
+        assert_eq!(paper.tag_ids.len(), 1);
+        assert!(paper.pdf_sha256.is_some());
+
+        // Deletion in Paste must survive the next automatic Zotero import.
+        let id = &paper.id;
+        vault.delete_item(id).unwrap();
+        let sync = import_zotero_data_dir_with_base(&vault, &zdir, None).unwrap();
+        assert_eq!(sync.items_imported, 0);
+        vault.restore_item(id).unwrap();
+        assert_eq!(vault.get_item(id).unwrap().unwrap().collection_ids.len(), 2);
+        vault.delete_item(id).unwrap();
+        vault.permanent_delete_item(id).unwrap();
+        drop(vault);
+
+        let vault = PasteVault::open(dir.path().join("paste_vault")).unwrap();
+        let sync = import_zotero_data_dir_with_base(&vault, &zdir, None).unwrap();
+        assert_eq!(sync.items_imported, 0);
+        let remaining = vault.list_all_items().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, note.id);
+        assert!(remaining[0].pdf_sha256.is_none());
+        assert!(vault.list_trashed_items().unwrap().is_empty());
+        assert!(zdir.join("storage/ABCD1234/paper.pdf").is_file());
     }
 
     #[test]

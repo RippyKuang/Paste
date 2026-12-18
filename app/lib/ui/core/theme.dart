@@ -126,6 +126,7 @@ class PasteTheme {
     ItemType.book => Icons.menu_book_outlined,
     ItemType.thesis => Icons.school_outlined,
     ItemType.report => Icons.assignment_outlined,
+    ItemType.note => Icons.edit_note_rounded,
     ItemType.misc => Icons.insert_drive_file_outlined,
   };
 }

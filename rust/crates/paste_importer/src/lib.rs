@@ -98,13 +98,17 @@ pub fn attach_pdf_to_item(
     item_id: &str,
     pdf_path: impl AsRef<Path>,
 ) -> Result<Item> {
+    let mut item = vault
+        .get_item(item_id)?
+        .ok_or_else(|| anyhow::anyhow!("item not found: {item_id}"))?;
+    anyhow::ensure!(
+        item.item_type != paste_model::ItemType::Note,
+        "独立笔记不能关联 PDF"
+    );
     let bytes = std::fs::read(pdf_path.as_ref())?;
     let (sha256, _) = vault.blobs().put_pdf(&bytes)?;
     let inspected = inspect_pdf_bytes(&bytes).unwrap_or_default();
 
-    let mut item = vault
-        .get_item(item_id)?
-        .ok_or_else(|| anyhow::anyhow!("item not found: {item_id}"))?;
     item.pdf_sha256 = Some(sha256);
     item.page_count = inspected.pages.len() as u32;
     if item.doi.is_none() {
@@ -114,6 +118,7 @@ pub fn attach_pdf_to_item(
         item.arxiv_id = inspected.detected_arxiv_id.clone();
     }
     let saved = vault.upsert_item(item)?;
+    vault.update_pdf_page_count(&saved.id, saved.page_count)?;
 
     for (pidx, text) in &inspected.extracted_page_texts {
         if !text.trim().is_empty() {

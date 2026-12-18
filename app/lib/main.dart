@@ -34,6 +34,7 @@ Future<void> main() async {
   await Directory(vaultDir).create(recursive: true);
 
   final ffi = PasteFfiService.open(vaultDir);
+  await AndroidPlatformService.instance.loadFingerAction();
   runApp(PasteApp(ffi: ffi));
 }
 
@@ -67,14 +68,32 @@ class _PasteAppState extends State<PasteApp> {
     _canvasRepo = CanvasRepository(ffi: widget.ffi);
     _syncRepo = SyncRepository(ffi: widget.ffi);
     _clipboardService = ClipboardImageService();
-    _libraryVm = LibraryViewModel(repository: _libraryRepo)..initialize();
+    _libraryVm = LibraryViewModel(
+      repository: _libraryRepo,
+      onCatalogReloaded: _reconcileOpenTabs,
+    )..initialize();
     _syncVm = SyncViewModel(repository: _syncRepo)
       ..onRemoteChangesPulled = _handleRemoteChangesPulled
       ..initialize();
   }
 
-  void _handleRemoteChangesPulled() {
-    unawaited(_libraryVm.reloadSilently());
+  void _reconcileOpenTabs(List<LiteratureItem> items) {
+    if (!mounted || _openTabs.isEmpty) return;
+    final byId = {for (final item in items) item.id: item};
+    for (var i = _openTabs.length - 1; i >= 0; i--) {
+      final tab = _openTabs[i];
+      final item = byId[tab.item.id];
+      if (item == null) {
+        _closeTab(i, refresh: false);
+      } else if (tab.item.title != item.title) {
+        setState(() => tab.updateTitle(item.title));
+      }
+    }
+  }
+
+  Future<void> _handleRemoteChangesPulled() async {
+    await _libraryVm.reloadSilently();
+    if (!mounted) return;
     for (final tab in List<CanvasViewModel>.from(_openTabs)) {
       unawaited(tab.reloadFromSync());
     }
@@ -87,14 +106,15 @@ class _PasteAppState extends State<PasteApp> {
     );
   }
 
-  Future<String?> _fetchPdfOnDemand(String itemId, String? pdfSha256) async {
-    if (!_syncVm.isConfigured) return null;
-    await _syncRepo.fetchItemOnDemand(itemId);
-    final refreshed = await _libraryRepo.getItem(itemId);
-    return _libraryRepo.resolvePdfPath(refreshed?.pdfSha256 ?? pdfSha256);
+  Future<String?> _fetchItemOnDemand(LiteratureItem item) async {
+    await _syncRepo.fetchItemOnDemand(item.id);
+    if (item.isStandaloneNote) return null;
+    final refreshed = await _libraryRepo.getItem(item.id);
+    return _libraryRepo.resolvePdfPath(refreshed?.pdfSha256 ?? item.pdfSha256);
   }
 
   void _openCanvas(LiteratureItem item, {int? initialPage}) {
+    if (item.deleted) return;
     final existingIdx = _openTabs.indexWhere((t) => t.item.id == item.id);
     if (existingIdx >= 0) {
       setState(() {
@@ -107,13 +127,17 @@ class _PasteAppState extends State<PasteApp> {
     }
 
     final pdfPath = _libraryVm.resolvePdfPath(item);
+    final fetchOnOpen =
+        _syncVm.isConfigured &&
+        (!item.isStandaloneNote ||
+            _syncVm.status?.config.blobCachePolicy == BlobCachePolicy.onDemand);
     final vm = CanvasViewModel(
       item: item,
       pdfPath: pdfPath,
       repository: _canvasRepo,
       clipboardService: _clipboardService,
       initialPage: initialPage,
-      onDemandFetchPdf: (id) => _fetchPdfOnDemand(id, item.pdfSha256),
+      onDemandFetchItem: fetchOnOpen ? _fetchItemOnDemand : null,
     );
     setState(() {
       _openTabs.add(vm);
@@ -121,7 +145,7 @@ class _PasteAppState extends State<PasteApp> {
     });
   }
 
-  void _closeTab(int tabListIndex) {
+  void _closeTab(int tabListIndex, {bool refresh = true}) {
     if (tabListIndex < 0 || tabListIndex >= _openTabs.length) return;
     final removed = _openTabs[tabListIndex];
     final removedUiIndex = tabListIndex + 1;
@@ -134,7 +158,7 @@ class _PasteAppState extends State<PasteApp> {
       }
     });
     removed.dispose();
-    _libraryVm.initialize();
+    if (refresh) _libraryVm.initialize();
   }
 
   @override
@@ -189,7 +213,9 @@ class _PasteAppState extends State<PasteApp> {
                       constraints.maxWidth < PasteBreakpoints.compactMax;
                   return Column(
                     children: [
-                      if (!isCompact) _buildZoteroTabBar(innerContext),
+                      if (!isCompact &&
+                          (!Platform.isAndroid || _activeTabIndex == 0))
+                        _buildZoteroTabBar(innerContext),
                       Expanded(
                         child: IndexedStack(
                           index: _activeTabIndex,
@@ -257,7 +283,9 @@ class _PasteAppState extends State<PasteApp> {
                     final tab = _openTabs[idx];
                     final uiIdx = idx + 1;
                     return _ZoteroTopTab(
-                      icon: tab.item.pdfSha256 != null
+                      icon: tab.item.isStandaloneNote
+                          ? Icons.edit_note_rounded
+                          : tab.item.pdfSha256 != null
                           ? Icons.picture_as_pdf_rounded
                           : Icons.description_outlined,
                       iconColor: tab.item.pdfSha256 != null

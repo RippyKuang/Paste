@@ -47,6 +47,12 @@ void main() {
 
         // 1. Device A seeds demo workspace and pushes to shared remote
         final demo = await libA.seedDemoWorkspace();
+        final inserted = await canvasA.editPage(
+          demo.id,
+          sourceCount: demo.pageCount,
+          pageId: 'source:1',
+          action: PageAction.insertAfter,
+        );
         final pushA1 = await syncA.runSyncBlocking();
         expect(pushA1.catalogOpsPushed, greaterThanOrEqualTo(1));
         expect(pushA1.canvasOpsPushed, greaterThanOrEqualTo(1));
@@ -75,13 +81,15 @@ void main() {
 
         final canvasStateB = await canvasB.loadCanvas(demo.id);
         expect(canvasStateB.notes.length, greaterThanOrEqualTo(2));
+        expect(canvasStateB.pages.last.id, inserted.pages.last.id);
+        expect(canvasStateB.pages.last.isBlank, isTrue);
 
         // 3. Concurrent offline edits on Device A and Device B
         // Device B (tablet): stars item + adds stylus ink stroke
         await libB.setItemStarred(demo.id, true);
         const tabletStroke = StrokeModel(
           id: 'tablet_stroke_sync_1',
-          pageIndex: 0,
+          pageIndex: 2,
           tool: StrokeTool.pen,
           colorArgb: 0xFF2563EB,
           baseWidthPt: 2.2,
@@ -111,6 +119,12 @@ void main() {
           updatedAt: 100,
         );
         await canvasA.upsertNote(demo.id, desktopNote);
+        await canvasA.editPage(
+          demo.id,
+          sourceCount: demo.pageCount,
+          pageId: 'source:0',
+          action: PageAction.insertBefore,
+        );
 
         // 4. Sync both ways and verify lossless convergence
         await syncA.runSyncBlocking();
@@ -128,6 +142,11 @@ void main() {
 
         final finalCanvasA = await canvasA.loadCanvas(demo.id);
         final finalCanvasB = await canvasB.loadCanvas(demo.id);
+        for (final state in [finalCanvasA, finalCanvasB]) {
+          expect(state.pages.map((p) => p.isBlank), [true, false, false, true]);
+          expect(state.strokes.single.pageIndex, 3);
+          expect(state.notes.every((n) => n.anchor.pageIndex == 1), isTrue);
+        }
         expect(
           finalCanvasA.strokes.any((s) => s.id == 'tablet_stroke_sync_1'),
           isTrue,

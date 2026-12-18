@@ -1,6 +1,6 @@
 use anyhow::Result;
 use paste_model::{
-    Collection, CollectionTreeNode, DocLink, FilterQuery, Item, NoteBlock, SearchHit, SmartFilter,
+    CanvasState, Collection, CollectionTreeNode, DocLink, FilterQuery, Item, NoteBlock, SearchHit, SmartFilter,
     Tag,
 };
 use rusqlite::{Connection, params};
@@ -11,6 +11,8 @@ use std::path::Path;
 /// Never synced directly to cloud; deterministically rebuilt from CRDT state.
 pub struct IndexDb {
     conn: Connection,
+    // Only edited documents need a map from original PDF to visible page numbers.
+    pdf_positions: HashMap<String, HashMap<u32, u32>>,
 }
 
 impl IndexDb {
@@ -18,7 +20,7 @@ impl IndexDb {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let db = Self { conn };
+        let db = Self { conn, pdf_positions: HashMap::new() };
         db.migrate()?;
         Ok(db)
     }
@@ -338,6 +340,20 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn reindex_canvas(&mut self, state: &CanvasState) -> Result<()> {
+        self.reindex_item_notes(&state.item_id, &state.notes)?;
+        if state.pages.is_empty() {
+            self.pdf_positions.remove(&state.item_id);
+        } else {
+            let positions = state.pages.iter().enumerate()
+                .filter(|(_, page)| !page.is_blank)
+                .map(|(i, page)| (page.source_index, i as u32))
+                .collect();
+            self.pdf_positions.insert(state.item_id.clone(), positions);
+        }
+        Ok(())
+    }
+
     pub fn reindex_item_notes(&mut self, item_id: &str, notes: &[NoteBlock]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM notes_index WHERE item_id = ?1", params![item_id])?;
@@ -621,7 +637,9 @@ impl IndexDb {
             // Note block hits (Markdown & Typst source!)
             let mut nstmt = self.conn.prepare(
                 "SELECT item_id, block_id, page_index, snippet(fts_notes, 3, '[', ']', '...', 12), bm25(fts_notes)
-                 FROM fts_notes WHERE fts_notes MATCH ?1 ORDER BY bm25(fts_notes) LIMIT ?2",
+                 FROM fts_notes WHERE fts_notes MATCH ?1
+                 AND item_id IN (SELECT id FROM items WHERE deleted = 0)
+                 ORDER BY bm25(fts_notes) LIMIT ?2",
             )?;
             for row in nstmt.query_map(params![&fts_q, limit as i64], |r| {
                 Ok(SearchHit {
@@ -639,19 +657,32 @@ impl IndexDb {
             // PDF page text hits
             let mut pstmt = self.conn.prepare(
                 "SELECT item_id, page_index, snippet(fts_pdf_text, 2, '[', ']', '...', 12), bm25(fts_pdf_text)
-                 FROM fts_pdf_text WHERE fts_pdf_text MATCH ?1 ORDER BY bm25(fts_pdf_text) LIMIT ?2",
+                 FROM fts_pdf_text WHERE fts_pdf_text MATCH ?1
+                 AND item_id IN (SELECT id FROM items WHERE deleted = 0)
+                 ORDER BY bm25(fts_pdf_text)",
             )?;
-            for row in pstmt.query_map(params![&fts_q, limit as i64], |r| {
-                Ok(SearchHit {
-                    item_id: r.get(0)?,
+            let mut rows = pstmt.query(params![&fts_q])?;
+            let mut remaining = limit;
+            while remaining > 0 {
+                let Some(r) = rows.next()? else { break };
+                let item_id = r.get::<_, String>(0)?;
+                let source = r.get::<_, u32>(1)?;
+                let page_index = match self.pdf_positions.get(&item_id) {
+                    Some(map) => match map.get(&source) {
+                        Some(index) => *index,
+                        None => continue, // Deleted pages must not consume the search limit.
+                    },
+                    None => source,
+                };
+                hits.push(SearchHit {
+                    item_id,
                     source: "pdf".into(),
                     block_id: None,
-                    page_index: Some(r.get::<_, i64>(1)? as u32),
+                    page_index: Some(page_index),
                     snippet: r.get(2)?,
                     score: -r.get::<_, f64>(3)?,
-                })
-            })? {
-                hits.push(row?);
+                });
+                remaining -= 1;
             }
         } else {
             // Short 1–2 char fallback (e.g. "RL", "公式", "扩散")
@@ -676,7 +707,8 @@ impl IndexDb {
 
             let mut nstmt = self.conn.prepare(
                 "SELECT item_id, block_id, page_index, substr(content, 1, 120) FROM notes_index
-                 WHERE content LIKE ?1 LIMIT ?2",
+                 WHERE content LIKE ?1 AND item_id IN (SELECT id FROM items WHERE deleted = 0)
+                 LIMIT ?2",
             )?;
             for row in nstmt.query_map(params![&pat, limit as i64], |r| {
                 Ok(SearchHit {

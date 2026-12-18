@@ -1,11 +1,13 @@
 use crate::catalog::{val_bool, val_bytes, val_f32, val_i64, val_str};
+use crate::pages::PageOrder;
 use anyhow::{Result, anyhow};
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use paste_model::{
     CanvasSizeMode, CanvasState, Highlight, ImageBlock, NoteBlock, NoteFormat, NoteStyle,
-    PaperBackground, RectPt, SheetConfig, SpatialAnchor, Stroke, StrokeTool, StrokeTransform,
-    decode_stroke_points, encode_stroke_points, now_ms,
+    PageAction, PaperBackground, RectPt, SheetConfig, SpatialAnchor, Stroke, StrokeTool,
+    StrokeTransform, decode_stroke_points, encode_stroke_points, now_ms,
 };
+use std::sync::RwLock;
 
 /// Per-paper spatial canvas CRDT document.
 /// - Strokes: atomic per-stroke LoroMap entries with compact quantized binary point blobs.
@@ -14,28 +16,32 @@ use paste_model::{
 pub struct CanvasCrdt {
     item_id: String,
     doc: LoroDoc,
+    order: RwLock<PageOrder>,
 }
 
 impl CanvasCrdt {
     pub fn new(item_id: String) -> Self {
         let doc = LoroDoc::new();
-        Self { item_id, doc }
+        Self {
+            item_id,
+            doc,
+            order: RwLock::default(),
+        }
     }
 
     pub fn with_peer_id(item_id: String, peer_id: u64) -> Result<Self> {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(peer_id)
+        let canvas = Self::new(item_id);
+        canvas
+            .doc
+            .set_peer_id(peer_id)
             .map_err(|e| anyhow!("failed to set canvas peer_id: {e}"))?;
-        Ok(Self { item_id, doc })
+        Ok(canvas)
     }
 
     pub fn from_bytes(item_id: String, bytes: &[u8]) -> Result<Self> {
-        let doc = LoroDoc::new();
-        if !bytes.is_empty() {
-            doc.import(bytes)
-                .map_err(|e| anyhow!("failed to import canvas crdt: {e}"))?;
-        }
-        Ok(Self { item_id, doc })
+        let canvas = Self::new(item_id);
+        canvas.import_bytes(bytes)?;
+        Ok(canvas)
     }
 
     pub fn item_id(&self) -> &str {
@@ -47,6 +53,7 @@ impl CanvasCrdt {
             self.doc
                 .import(bytes)
                 .map_err(|e| anyhow!("failed to import canvas updates: {e}"))?;
+            *self.order.write().unwrap() = PageOrder::load(&self.doc);
         }
         Ok(())
     }
@@ -65,6 +72,25 @@ impl CanvasCrdt {
 
     pub fn version_vector(&self) -> VersionVector {
         self.doc.oplog_vv()
+    }
+
+    pub fn edit_page(&self, source_count: u32, target: &str, action: PageAction) -> Result<()> {
+        self.order
+            .write()
+            .unwrap()
+            .edit(&self.doc, source_count, target, action)
+    }
+
+    pub fn update_pdf_page_count(&self, count: u32) -> Result<()> {
+        let mut order = self.order.write().unwrap();
+        if count > 0 && !order.pages.is_empty() {
+            self.doc
+                .get_map("page_settings")
+                .insert("sourceCount", count as i64)?;
+            self.doc.commit();
+            *order = PageOrder::load(&self.doc);
+        }
+        Ok(())
     }
 
     // ---- Sheet Config (Customizable Canvas Size & Margin Layout) ----
@@ -148,8 +174,10 @@ impl CanvasCrdt {
     // ---- Vector Ink Strokes ----
 
     pub fn upsert_stroke(&self, stroke: &Stroke) -> Result<()> {
+        let page_id = self.order.read().unwrap().id_at(stroke.page_index)?;
         let strokes = self.doc.get_map("strokes");
         let entry = strokes.ensure_mergeable_map(&stroke.id)?;
+        entry.insert("pageId", page_id)?;
         entry.insert("id", stroke.id.as_str())?;
         entry.insert("pageIndex", stroke.page_index as i64)?;
         entry.insert("tool", serde_json::to_string(&stroke.tool)?)?;
@@ -166,7 +194,11 @@ impl CanvasCrdt {
         Ok(())
     }
 
-    pub fn update_stroke_transform(&self, stroke_id: &str, transform: StrokeTransform) -> Result<()> {
+    pub fn update_stroke_transform(
+        &self,
+        stroke_id: &str,
+        transform: StrokeTransform,
+    ) -> Result<()> {
         let strokes = self.doc.get_map("strokes");
         let entry = strokes.ensure_mergeable_map(stroke_id)?;
         entry.insert("transformJson", serde_json::to_string(&transform)?)?;
@@ -184,8 +216,10 @@ impl CanvasCrdt {
     // ---- PDF Highlights ----
 
     pub fn upsert_highlight(&self, h: &Highlight) -> Result<()> {
+        let page_id = self.order.read().unwrap().id_at(h.page_index)?;
         let map = self.doc.get_map("highlights");
         let entry = map.ensure_mergeable_map(&h.id)?;
+        entry.insert("pageId", page_id)?;
         entry.insert("id", h.id.as_str())?;
         entry.insert("pageIndex", h.page_index as i64)?;
         entry.insert("rectsJson", serde_json::to_string(&h.rects)?)?;
@@ -210,8 +244,10 @@ impl CanvasCrdt {
     // ---- Markdown & Typst Spatial Note Blocks ----
 
     pub fn upsert_note(&self, note: &NoteBlock) -> Result<()> {
+        let page_id = self.order.read().unwrap().id_at(note.anchor.page_index)?;
         let notes = self.doc.get_map("notes");
         let entry = notes.ensure_mergeable_map(&note.id)?;
+        entry.insert("pageId", page_id)?;
         entry.insert("id", note.id.as_str())?;
         entry.insert("format", serde_json::to_string(&note.format)?)?;
         entry.insert("anchorJson", serde_json::to_string(&note.anchor)?)?;
@@ -229,8 +265,10 @@ impl CanvasCrdt {
     }
 
     pub fn update_note_anchor(&self, note_id: &str, anchor: &SpatialAnchor) -> Result<()> {
+        let page_id = self.order.read().unwrap().id_at(anchor.page_index)?;
         let notes = self.doc.get_map("notes");
         let entry = notes.ensure_mergeable_map(note_id)?;
+        entry.insert("pageId", page_id)?;
         entry.insert("anchorJson", serde_json::to_string(anchor)?)?;
         entry.insert("updatedAt", now_ms())?;
         self.doc.commit();
@@ -258,8 +296,10 @@ impl CanvasCrdt {
     // ---- Visual Image Blocks ----
 
     pub fn upsert_image(&self, img: &ImageBlock) -> Result<()> {
+        let page_id = self.order.read().unwrap().id_at(img.page_index)?;
         let images = self.doc.get_map("images");
         let entry = images.ensure_mergeable_map(&img.id)?;
+        entry.insert("pageId", page_id)?;
         entry.insert("id", img.id.as_str())?;
         entry.insert("imgSha256", img.img_sha256.as_str())?;
         entry.insert("ext", img.ext.as_str())?;
@@ -291,10 +331,17 @@ impl CanvasCrdt {
     // ---- Snapshot Materialization ----
 
     pub fn snapshot(&self) -> CanvasState {
+        let order = self.order.read().unwrap();
+        let page_of = |id: Option<&LoroValue>, index: Option<&LoroValue>| {
+            order.position(val_str(id), val_i64(index).unwrap_or(0).max(0) as u32)
+        };
         let mut strokes = Vec::new();
         if let LoroValue::Map(m) = self.doc.get_map("strokes").get_deep_value() {
             for (k, v) in m.iter() {
                 let LoroValue::Map(sm) = v else { continue };
+                let Some(page_index) = page_of(sm.get("pageId"), sm.get("pageIndex")) else {
+                    continue;
+                };
                 let Some(blob) = val_bytes(sm.get("pointsBlob")) else {
                     continue;
                 };
@@ -312,7 +359,7 @@ impl CanvasCrdt {
                     .unwrap_or_default();
                 strokes.push(Stroke {
                     id: val_str(sm.get("id")).unwrap_or_else(|| k.clone()),
-                    page_index: val_i64(sm.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    page_index,
                     tool,
                     color_argb: val_i64(sm.get("colorArgb")).unwrap_or(0xFF1F2937) as u32,
                     base_width_pt: val_f32(sm.get("baseWidthPt")).unwrap_or(2.0),
@@ -331,12 +378,15 @@ impl CanvasCrdt {
         if let LoroValue::Map(m) = self.doc.get_map("highlights").get_deep_value() {
             for (k, v) in m.iter() {
                 let LoroValue::Map(hm) = v else { continue };
+                let Some(page_index) = page_of(hm.get("pageId"), hm.get("pageIndex")) else {
+                    continue;
+                };
                 let rects = val_str(hm.get("rectsJson"))
                     .and_then(|s| serde_json::from_str::<Vec<RectPt>>(&s).ok())
                     .unwrap_or_default();
                 highlights.push(Highlight {
                     id: val_str(hm.get("id")).unwrap_or_else(|| k.clone()),
-                    page_index: val_i64(hm.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    page_index,
                     rects,
                     selected_text: val_str(hm.get("selectedText")).unwrap_or_default(),
                     color_argb: val_i64(hm.get("colorArgb")).unwrap_or(0x66FDE047) as u32,
@@ -354,7 +404,7 @@ impl CanvasCrdt {
                 let format = val_str(nm.get("format"))
                     .and_then(|s| serde_json::from_str::<NoteFormat>(&s).ok())
                     .unwrap_or_default();
-                let anchor = val_str(nm.get("anchorJson"))
+                let mut anchor = val_str(nm.get("anchorJson"))
                     .and_then(|s| serde_json::from_str::<SpatialAnchor>(&s).ok())
                     .unwrap_or(SpatialAnchor {
                         page_index: 0,
@@ -364,6 +414,11 @@ impl CanvasCrdt {
                         target_rect: None,
                         show_connector: true,
                     });
+                let Some(page_index) = order.position(val_str(nm.get("pageId")), anchor.page_index)
+                else {
+                    continue;
+                };
+                anchor.page_index = page_index;
                 let style = val_str(nm.get("styleJson"))
                     .and_then(|s| serde_json::from_str::<NoteStyle>(&s).ok())
                     .unwrap_or_default();
@@ -384,13 +439,16 @@ impl CanvasCrdt {
         if let LoroValue::Map(m) = self.doc.get_map("images").get_deep_value() {
             for (k, v) in m.iter() {
                 let LoroValue::Map(im) = v else { continue };
+                let Some(page_index) = page_of(im.get("pageId"), im.get("pageIndex")) else {
+                    continue;
+                };
                 let target_rect = val_str(im.get("targetRectJson"))
                     .and_then(|s| serde_json::from_str::<RectPt>(&s).ok());
                 images.push(ImageBlock {
                     id: val_str(im.get("id")).unwrap_or_else(|| k.clone()),
                     img_sha256: val_str(im.get("imgSha256")).unwrap_or_default(),
                     ext: val_str(im.get("ext")).unwrap_or_else(|| "png".into()),
-                    page_index: val_i64(im.get("pageIndex")).unwrap_or(0).max(0) as u32,
+                    page_index,
                     x_pt: val_f32(im.get("xPt")).unwrap_or(540.0),
                     y_pt: val_f32(im.get("yPt")).unwrap_or(80.0),
                     width_pt: val_f32(im.get("widthPt")).unwrap_or(280.0),
@@ -409,6 +467,7 @@ impl CanvasCrdt {
         CanvasState {
             item_id: self.item_id.clone(),
             sheet_config: self.get_sheet_config(),
+            pages: order.pages.clone(),
             preamble: self.get_preamble(),
             strokes,
             highlights,
@@ -422,6 +481,48 @@ impl CanvasCrdt {
 mod tests {
     use super::*;
     use paste_model::StrokePoint;
+
+    #[test]
+    fn concurrent_insertions_keep_their_own_notes_after_merge_and_reopen() {
+        let a = CanvasCrdt::with_peer_id("paper".into(), 10).unwrap();
+        let b = CanvasCrdt::with_peer_id("paper".into(), 20).unwrap();
+        assert!(a.edit_page(1, "source:0", PageAction::Delete).is_err());
+        for peer in [&a, &b] {
+            peer.edit_page(2, "source:0", PageAction::InsertAfter)
+                .unwrap();
+            let id = peer.snapshot().pages[1].id.clone();
+            peer.update_note_anchor(
+                &id,
+                &SpatialAnchor {
+                    page_index: 1,
+                    x_pt: 5.0,
+                    y_pt: 5.0,
+                    width_pt: 120.0,
+                    target_rect: None,
+                    show_connector: false,
+                },
+            )
+            .unwrap();
+        }
+        let a_bytes = a.export_snapshot().unwrap();
+        a.import_bytes(&b.export_snapshot().unwrap()).unwrap();
+        b.import_bytes(&a_bytes).unwrap();
+        assert_eq!(a.snapshot().pages, b.snapshot().pages);
+        assert_eq!(a.snapshot().pages[3].id, "source:1");
+        b.edit_page(2, "source:0", PageAction::Delete).unwrap();
+        assert!(b.snapshot().pages.iter().all(|page| page.id != "source:0"));
+        b.edit_page(2, "source:1", PageAction::InsertAfter).unwrap();
+        b.set_sheet_config(&SheetConfig::default()).unwrap();
+        let reopened =
+            CanvasCrdt::from_bytes("paper".into(), &b.export_snapshot().unwrap()).unwrap();
+        let state = reopened.snapshot();
+        assert_eq!(state.pages.len(), 4);
+        assert!(state.pages[3].is_blank);
+        assert_eq!(state.notes.len(), 2);
+        for note in state.notes {
+            assert_eq!(state.pages[note.anchor.page_index as usize].id, note.id);
+        }
+    }
 
     #[test]
     fn concurrent_tablet_ink_and_desktop_typst_note_merge_losslessly() {

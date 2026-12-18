@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod catalog;
+mod pages;
 
 pub use canvas::CanvasCrdt;
 pub use catalog::CatalogCrdt;

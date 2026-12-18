@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Paste
+Comment=Read and annotate research papers
+Comment[zh_CN]=管理文献、阅读论文与手写批注
+Exec=paste_app
+Icon=dev.paste.paste_app
+Terminal=false
+Categories=Office;
+StartupWMClass=dev.paste.paste_app

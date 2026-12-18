@@ -428,11 +428,30 @@ pub struct ImageBlock {
     pub created_at: i64,
 }
 
+/// A blank sheet inherits dimensions from its source, without rendering the PDF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasPage {
+    pub id: String,
+    pub source_index: u32,
+    pub is_blank: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageAction {
+    InsertBefore,
+    InsertAfter,
+    Delete,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasState {
     pub item_id: String,
     pub sheet_config: SheetConfig,
+    #[serde(default)]
+    pub pages: Vec<CanvasPage>,
     pub preamble: String,
     pub strokes: Vec<Stroke>,
     pub highlights: Vec<Highlight>,

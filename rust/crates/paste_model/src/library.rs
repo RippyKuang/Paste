@@ -29,6 +29,7 @@ pub enum ItemType {
     Book,
     Thesis,
     Report,
+    Note,
     Misc,
 }
 
@@ -41,6 +42,7 @@ impl ItemType {
             Self::Book => "book",
             Self::Thesis => "thesis",
             Self::Report => "report",
+            Self::Note => "note",
             Self::Misc => "misc",
         }
     }
@@ -53,6 +55,7 @@ impl ItemType {
             "book" | "booksection" => Self::Book,
             "thesis" | "phdthesis" | "mastersthesis" => Self::Thesis,
             "report" | "techreport" => Self::Report,
+            "note" => Self::Note,
             _ => Self::Misc,
         }
     }
@@ -86,6 +89,15 @@ impl ReadingStatus {
             _ => Self::Unread,
         }
     }
+}
+
+/// A paper matched by DOI or title may carry more than one Zotero source key.
+pub fn zotero_keys(extra_bibtex: &str) -> impl Iterator<Item = &str> {
+    extra_bibtex
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("zotero_key:"))
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
 }
 
 /// Core bibliographic literature item.

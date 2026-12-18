@@ -1,3 +1,4 @@
+pub mod export;
 pub mod fonts;
 pub mod markdown;
 
@@ -94,17 +95,8 @@ impl TypstEngine {
         }
     }
 
-    pub fn render_block(&self, req: &RenderRequest) -> Result<Arc<RenderedBitmap>> {
+    fn layout_block(&self, req: &RenderRequest) -> (Option<PagedDocument>, Vec<TypstDiagnostic>) {
         let width_pt = req.width_pt.clamp(120.0, 2000.0);
-        // Quantize dpi_scale to 0.25 buckets for high cache hit rate during smooth zoom
-        let dpi_bucket = ((req.dpi_scale.clamp(0.75, 6.0) * 4.0).round() / 4.0).max(0.75);
-        let cache_key = compute_cache_key(req, width_pt, dpi_bucket);
-
-        if let Some(hit) = self.cache.lock().get(&cache_key).cloned() {
-            return Ok(hit);
-        }
-
-        let start = std::time::Instant::now();
         let body_typst = match req.format {
             NoteFormat::Typst => req.source.clone(),
             NoteFormat::Markdown => markdown::markdown_to_typst(&req.source),
@@ -133,7 +125,7 @@ impl TypstEngine {
             library: &self.library,
             main_id,
             main_source: main_source.clone(),
-            bib_bytes,
+            resource: bib_bytes.map(|data| ("library.bib", data)),
             vault_root: self.vault_root.as_deref(),
         };
 
@@ -144,7 +136,28 @@ impl TypstEngine {
         }
 
         match warned.output {
-            Ok(doc) => {
+            Ok(doc) => (Some(doc), diagnostics),
+            Err(errors) => {
+                for e in &errors {
+                    diagnostics.push(convert_diag(&world, &main_source, e, header_lines));
+                }
+                (None, diagnostics)
+            }
+        }
+    }
+
+    pub fn render_block(&self, req: &RenderRequest) -> Result<Arc<RenderedBitmap>> {
+        let width_pt = req.width_pt.clamp(120.0, 2000.0);
+        // Quantize dpi_scale to 0.25 buckets for high cache hit rate during smooth zoom
+        let dpi_bucket = ((req.dpi_scale.clamp(0.75, 6.0) * 4.0).round() / 4.0).max(0.75);
+        let cache_key = compute_cache_key(req, width_pt, dpi_bucket);
+        if let Some(hit) = self.cache.lock().get(&cache_key).cloned() {
+            return Ok(hit);
+        }
+        let start = std::time::Instant::now();
+        let (doc, diagnostics) = self.layout_block(req);
+        match doc {
+            Some(doc) => {
                 let pages = doc.pages();
                 if pages.is_empty() {
                     let bmp = Arc::new(RenderedBitmap {
@@ -214,10 +227,7 @@ impl TypstEngine {
                 self.cache.lock().put(cache_key, bmp.clone());
                 Ok(bmp)
             }
-            Err(errors) => {
-                for e in &errors {
-                    diagnostics.push(convert_diag(&world, &main_source, e, header_lines));
-                }
+            None => {
                 Ok(Arc::new(RenderedBitmap {
                     width_px: 0,
                     height_px: 0,
@@ -260,6 +270,13 @@ impl TypstEngine {
 
     /// Compile an arbitrary self-contained Typst document into a real vector PDF (selectable text!).
     pub fn compile_to_pdf(&self, source: &str) -> Result<Vec<u8>> {
+        let doc = self.compile_document(source, None)?;
+        let pdf_bytes = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default())
+            .map_err(|errs| anyhow::anyhow!("Typst PDF export failed: {errs:?}"))?;
+        Ok(pdf_bytes)
+    }
+
+    fn compile_document(&self, source: &str, resource: Option<(&str, Bytes)>) -> Result<PagedDocument> {
         let main_id = FileId::new(RootedPath::new(
             VirtualRoot::Project,
             VirtualPath::new("/doc.typ").expect("valid virtual path"),
@@ -269,16 +286,11 @@ impl TypstEngine {
             library: &self.library,
             main_id,
             main_source,
-            bib_bytes: None,
+            resource,
             vault_root: self.vault_root.as_deref(),
         };
-        let warned = typst::compile::<PagedDocument>(&world);
-        let doc = warned
-            .output
-            .map_err(|errs| anyhow::anyhow!("Typst PDF compile failed: {errs:?}"))?;
-        let pdf_bytes = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default())
-            .map_err(|errs| anyhow::anyhow!("Typst PDF export failed: {errs:?}"))?;
-        Ok(pdf_bytes)
+        typst::compile::<PagedDocument>(&world).output
+            .map_err(|errs| anyhow::anyhow!("Typst PDF compile failed: {errs:?}"))
     }
 }
 
@@ -378,7 +390,7 @@ struct PasteTypstWorld<'a> {
     library: &'a LazyHash<Library>,
     main_id: FileId,
     main_source: Source,
-    bib_bytes: Option<Bytes>,
+    resource: Option<(&'a str, Bytes)>,
     vault_root: Option<&'a std::path::Path>,
 }
 
@@ -406,9 +418,9 @@ impl World for PasteTypstWorld<'_> {
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         let rel = std::path::Path::new(id.vpath().get_without_slash());
-        if rel == std::path::Path::new("library.bib") {
-            if let Some(ref b) = self.bib_bytes {
-                return Ok(b.clone());
+        if let Some((name, bytes)) = &self.resource {
+            if rel == std::path::Path::new(name) {
+                return Ok(bytes.clone());
             }
         }
         if let Some(root) = self.vault_root {

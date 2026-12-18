@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use paste_crdt::{CanvasCrdt, CatalogCrdt, VersionVector};
 use paste_model::{
     CanvasState, Collection, CollectionTreeNode, DocLink, FilterQuery, Highlight, ImageBlock, Item,
-    NoteBlock, ReadingStatus, SearchHit, SheetConfig, SmartFilter, SpatialAnchor, Stroke,
+    NoteBlock, PageAction, ReadingStatus, SearchHit, SheetConfig, SmartFilter, SpatialAnchor, Stroke,
     StrokeTransform, Tag, new_id, now_ms,
 };
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ impl PasteVault {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Ok(c) = CanvasCrdt::from_bytes(stem.to_string(), &bytes) {
                         let snap = c.snapshot();
-                        let _ = self.index.lock().reindex_item_notes(stem, &snap.notes);
+                        let _ = self.index.lock().reindex_canvas(&snap);
                     }
                 }
             }
@@ -248,7 +248,9 @@ impl PasteVault {
         if item.id.is_empty() {
             item.id = new_id();
         }
-        if item.citekey.is_empty() {
+        if item.item_type == paste_model::ItemType::Note {
+            anyhow::ensure!(item.pdf_sha256.is_none(), "独立笔记不能关联 PDF");
+        } else if item.citekey.is_empty() {
             item.citekey = item.generate_citekey();
         }
         let catalog = self.catalog.lock();
@@ -457,6 +459,32 @@ impl PasteVault {
         self.with_canvas(item_id, false, |c| Ok(c.snapshot()))
     }
 
+    pub fn update_pdf_page_count(&self, item_id: &str, count: u32) -> Result<()> {
+        if count == 0 || !self.canvas_file(item_id).exists() {
+            return Ok(());
+        }
+        let state = self.with_canvas(item_id, true, |c| {
+            c.update_pdf_page_count(count)?;
+            Ok(c.snapshot())
+        })?;
+        self.index.lock().reindex_canvas(&state)
+    }
+
+    pub fn edit_page(
+        &self,
+        item_id: &str,
+        source_count: u32,
+        target: &str,
+        action: PageAction,
+    ) -> Result<CanvasState> {
+        let state = self.with_canvas(item_id, true, |c| {
+            c.edit_page(source_count, target, action)?;
+            Ok(c.snapshot())
+        })?;
+        self.index.lock().reindex_canvas(&state)?;
+        Ok(state)
+    }
+
     pub fn set_sheet_config(&self, item_id: &str, cfg: &SheetConfig) -> Result<()> {
         self.with_canvas(item_id, true, |c| c.set_sheet_config(cfg))
     }
@@ -641,12 +669,11 @@ impl PasteVault {
     }
 
     pub fn import_canvas_bytes(&self, item_id: &str, bytes: &[u8]) -> Result<()> {
-        let notes = self.with_canvas(item_id, true, |c| {
+        let state = self.with_canvas(item_id, true, |c| {
             c.import_bytes(bytes)?;
-            Ok(c.snapshot().notes)
+            Ok(c.snapshot())
         })?;
-        self.index.lock().reindex_item_notes(item_id, &notes)?;
-        Ok(())
+        self.index.lock().reindex_canvas(&state)
     }
 
     /// List immutable local blob files as `(kind, filename, full_path)` tuples.
@@ -698,7 +725,9 @@ impl PasteVault {
             if canvas.notes.is_empty() {
                 continue;
             }
-            let raw_key = if item.citekey.trim().is_empty() {
+            let raw_key = if item.item_type == paste_model::ItemType::Note {
+                format!("note_{}", item.id)
+            } else if item.citekey.trim().is_empty() {
                 item.generate_citekey()
             } else {
                 item.citekey.clone()
@@ -753,6 +782,7 @@ impl PasteVault {
         let mut out = String::new();
         for item in &items {
             let entry_type = match item.item_type {
+                paste_model::ItemType::Note => continue,
                 paste_model::ItemType::Article => "article",
                 paste_model::ItemType::Inproceedings => "inproceedings",
                 paste_model::ItemType::Book => "book",

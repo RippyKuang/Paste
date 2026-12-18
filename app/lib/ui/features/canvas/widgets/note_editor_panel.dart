@@ -11,11 +11,13 @@ class NoteEditorPanel extends StatefulWidget {
     super.key,
     required this.vm,
     required this.note,
+    this.focusNode,
     this.isBottomSheet = false,
   });
 
   final CanvasViewModel vm;
   final NoteBlockModel note;
+  final FocusNode? focusNode;
   final bool isBottomSheet;
 
   @override
@@ -40,7 +42,7 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
   }
 
   void _syncIfNeeded() {
-    if (_boundNoteId != widget.note.id) {
+    if (_boundNoteId != widget.note.id || _ctrl.text != widget.note.content) {
       _boundNoteId = widget.note.id;
       _ctrl.text = widget.note.content;
     }
@@ -86,26 +88,35 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
             ),
             child: Row(
               children: [
-                SegmentedButton<NoteFormat>(
-                  segments: const [
-                    ButtonSegment(
-                      value: NoteFormat.markdown,
-                      label: Text('Markdown', style: TextStyle(fontSize: 13)),
+                Expanded(
+                  child: FittedBox(
+                    alignment: Alignment.centerLeft,
+                    fit: BoxFit.scaleDown,
+                    child: SegmentedButton<NoteFormat>(
+                      showSelectedIcon: !widget.isBottomSheet,
+                      segments: const [
+                        ButtonSegment(
+                          value: NoteFormat.markdown,
+                          label: Text(
+                            'Markdown',
+                            style: TextStyle(fontSize: 13),
+                          ),
+                        ),
+                        ButtonSegment(
+                          value: NoteFormat.typst,
+                          label: Text('Typst', style: TextStyle(fontSize: 13)),
+                        ),
+                      ],
+                      selected: {widget.note.format},
+                      onSelectionChanged: (s) =>
+                          widget.vm.updateNoteFormat(widget.note.id, s.first),
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                      ),
                     ),
-                    ButtonSegment(
-                      value: NoteFormat.typst,
-                      label: Text('Typst', style: TextStyle(fontSize: 13)),
-                    ),
-                  ],
-                  selected: {widget.note.format},
-                  onSelectionChanged: (s) =>
-                      widget.vm.updateNoteFormat(widget.note.id, s.first),
-                  style: const ButtonStyle(
-                    visualDensity: VisualDensity.compact,
                   ),
                 ),
-                const Spacer(),
-                if (render != null)
+                if (render != null && !widget.isBottomSheet)
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -152,6 +163,8 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: TextField(
+                key: ValueKey(widget.note.id),
+                focusNode: widget.focusNode,
                 controller: _ctrl,
                 maxLines: null,
                 expands: true,
@@ -163,9 +176,7 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
                   color: PasteColors.ink,
                 ),
                 decoration: InputDecoration(
-                  hintText: isTypst
-                      ? '编写原生 Typst 公式与推导（透明背景，支持 @citekey 引用）…'
-                      : '编写 Markdown 与 LaTeX 公式 (\$...\$ / \$\$...\$\$，透明背景离线渲染)…',
+                  hintText: isTypst ? '编写原生 Typst 公式与推导（透明背景，支持 @citekey 引用）…' : '编写 Markdown 与 LaTeX 公式 (\$...\$ / \$\$...\$\$，透明背景离线渲染)…',
                   border: InputBorder.none,
                   enabledBorder: InputBorder.none,
                   focusedBorder: InputBorder.none,
@@ -180,7 +191,9 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
           // Diagnostics (never blanks out previous good preview on canvas!)
           if (render != null && render.diagnostics.isNotEmpty)
             Container(
-              constraints: const BoxConstraints(maxHeight: 110),
+              constraints: BoxConstraints(
+                maxHeight: widget.isBottomSheet ? 56 : 110,
+              ),
               padding: const EdgeInsets.all(10),
               decoration: const BoxDecoration(
                 color: Color(0xFFFEF2F2),
@@ -202,25 +215,21 @@ class _NoteEditorPanelState extends State<NoteEditorPanel> {
               ),
             ),
 
-          // Minimal Footer: layout width hint (no opaque card tint picker)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            decoration: const BoxDecoration(
-              color: PasteColors.sidebar,
-              border: Border(top: BorderSide(color: PasteColors.border)),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  '宽度 ${widget.note.anchor.widthPt.round()} pt · 拖拽画布中笔记右边缘可调整排版宽度',
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    color: PasteColors.inkMuted,
-                  ),
+          if (!widget.isBottomSheet)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: const BoxDecoration(
+                color: PasteColors.sidebar,
+                border: Border(top: BorderSide(color: PasteColors.border)),
+              ),
+              child: Text(
+                '宽度 ${widget.note.anchor.widthPt.round()} pt · 拖拽画布中笔记右边缘可调整排版宽度',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: PasteColors.inkMuted,
                 ),
-              ],
+              ),
             ),
-          ),
         ],
       ),
     );

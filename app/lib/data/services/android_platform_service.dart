@@ -1,6 +1,9 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import '../../domain/models/canvas_models.dart';
 
 class NativeStylusSample {
   const NativeStylusSample({
@@ -24,12 +27,14 @@ class NativeStylusStrokeEvent {
     required this.colorArgb,
     required this.opacity,
     required this.samples,
+    this.widthPt,
   });
 
   final String tool;
   final int colorArgb;
   final double opacity;
   final List<NativeStylusSample> samples;
+  final double? widthPt;
 }
 
 class AndroidDeviceProfile {
@@ -69,22 +74,50 @@ class AndroidPlatformService {
     'dev.paste.paste_app/platform',
   );
 
-  Future<void> Function(NativeStylusStrokeEvent stroke)? _strokeListener;
+  final _strokeListeners =
+      <String, Future<void> Function(NativeStylusStrokeEvent)>{};
   AndroidDeviceProfile? _cachedProfile;
+  FingerAction? _savedFingerAction;
+
+  FingerAction get fingerAction =>
+      _savedFingerAction ??
+      (defaultTargetPlatform == TargetPlatform.android
+          ? FingerAction.erase
+          : FingerAction.useTool);
+
+  Future<void> loadFingerAction() async {
+    if (!Platform.isAndroid) return;
+    final name = await _channel.invokeMethod<String>('getFingerAction');
+    _savedFingerAction = FingerAction.values
+        .where((v) => v.name == name)
+        .firstOrNull;
+  }
+
+  Future<void> saveFingerAction(FingerAction action) async {
+    _savedFingerAction = action;
+    if (Platform.isAndroid) {
+      await _channel.invokeMethod<void>('setFingerAction', action.name);
+    }
+  }
 
   bool get isAndroid => Platform.isAndroid;
 
   void setNativeStrokeListener(
+    String itemId,
     Future<void> Function(NativeStylusStrokeEvent stroke)? listener,
   ) {
-    _strokeListener = listener;
+    if (listener == null) {
+      _strokeListeners.remove(itemId);
+    } else {
+      _strokeListeners[itemId] = listener;
+    }
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (call.method == 'onNativeStrokeCompleted') {
-      final listener = _strokeListener;
-      if (listener == null) return true;
       final args = Map<String, dynamic>.from(call.arguments as Map);
+      final listener = _strokeListeners[args['itemId']];
+      if (listener == null) return true;
       final rawPts = (args['points'] as List<dynamic>? ?? const []);
       final samples = <NativeStylusSample>[];
       for (final raw in rawPts) {
@@ -105,6 +138,7 @@ class AndroidPlatformService {
             tool: (args['tool'] as String?) ?? 'pen',
             colorArgb: (args['colorArgb'] as num?)?.toInt() ?? 0xFF1D4ED8,
             opacity: (args['opacity'] as num?)?.toDouble() ?? 1.0,
+            widthPt: (args['widthPt'] as num?)?.toDouble(),
             samples: samples,
           ),
         );
@@ -158,29 +192,35 @@ class AndroidPlatformService {
   }
 
   /// Syncs the native Jetpack Ink front-buffered wet-ink overlay with Flutter's
-  /// active canvas tool, brush styling, and UI exclusion rectangles (in physical px).
+  /// active canvas tool, brush styling and drawable bounds (in physical pixels).
   Future<void> configureStylusOverlay({
     required bool enabled,
-    bool stylusOnly = true,
+    String? itemId,
     String tool = 'pen',
     int colorArgb = 0xFF1D4ED8,
     double strokeWidthPx = 4.0,
+    double widthPt = 2.0,
     double opacity = 1.0,
-    List<Rect> exclusionRectsPx = const [],
+    Rect? canvasBoundsPx,
   }) async {
     if (!Platform.isAndroid) return;
+    Map<String, double> bounds(Rect rect) => {
+      'l': rect.left,
+      't': rect.top,
+      'r': rect.right,
+      'b': rect.bottom,
+    };
+
     try {
       await _channel.invokeMethod<bool>('configureStylusOverlay', {
         'enabled': enabled,
-        'stylusOnly': stylusOnly,
+        'itemId': itemId,
         'tool': tool,
         'colorArgb': colorArgb,
         'strokeWidthPx': strokeWidthPx,
+        'widthPt': widthPt,
         'opacity': opacity,
-        'exclusionRectsPx': [
-          for (final r in exclusionRectsPx)
-            {'l': r.left, 't': r.top, 'r': r.right, 'b': r.bottom},
-        ],
+        if (canvasBoundsPx != null) 'canvasBoundsPx': bounds(canvasBoundsPx),
       });
     } catch (_) {
       // Fall back silently to Flutter's own vector ink overlay
