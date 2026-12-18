@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_BUILD_JOBS: '3'
+
+jobs:
+  check:
+    name: Check version and build browser extensions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match release tag to app version
+        if: github.event_name == 'push'
+        run: |
+          version=$(awk '/^version: / { print $2 }' app/pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
+          if [[ "$GITHUB_REF_NAME" != "v${version%+*}" ]]; then
+            echo "::error::Expected tag v${version%+*} from app/pubspec.yaml"
+            exit 1
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Test and package Chrome and Firefox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip libgdk-pixbuf2.0-bin librsvg2-common
+          node --test connector/test/*.test.js
+          node connector/build.js
+          for browser in chrome firefox; do
+            archive="app/build/connector/paste-connector-$browser.zip"
+            unzip -tq "$archive"
+            unzip -p "$archive" manifest.json | jq -e '.manifest_version == 3'
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extensions
+          path: app/build/connector/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  rust:
+    name: Rust tests
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Install GLib development files for GIO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglib2.0-dev pkg-config
+      - run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+
+  app:
+    name: Build ${{ matrix.platform }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev \
+            libglib2.0-dev desktop-file-utils fonts-noto-cjk
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android toolchain
+        if: matrix.platform == 'android'
+        run: |
+          rustup target add aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Install Flutter
+        run: |
+          git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Resolve locked Flutter dependencies
+        working-directory: app
+        run: |
+          flutter config --no-analytics
+          flutter precache --${{ matrix.platform }}
+          flutter pub get --enforce-lockfile
+      - name: Build native library, test Flutter and package Linux
+        if: matrix.platform == 'linux'
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --release -p paste_ffi
+          (cd app && flutter analyze --no-pub && flutter test --no-pub -r expanded && flutter build linux --release --no-pub)
+          release=app/build/linux/x64/release
+          test -x "$release/bundle/paste_app"
+          test -s "$release/bundle/lib/libpaste_ffi.so"
+          test -s "$release/bundle/lib/libpdfium.so"
+          mkdir -p dist
+          tar -czf dist/Paste-linux-x64.tar.gz --transform='s,^bundle,Paste,' -C "$release" bundle
+      - name: Build Android ARM64
+        if: matrix.platform == 'android'
+        run: ./scripts/build_android_apk.sh --rebuild-rust --no-pub
+      - name: Package Android test build
+        if: matrix.platform == 'android' && github.event_name == 'workflow_dispatch'
+        run: ./scripts/package_android.sh
+      - name: Sign and verify Android release
+        if: matrix.platform == 'android' && github.event_name == 'push'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./scripts/package_android.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: [check, rust, app]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums and publish the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          release_notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ -f "$release_notes" ]]; then
+            cat "$release_notes" > "$notes"
+          else
+            echo "## Paste $GITHUB_REF_NAME" > "$notes"
+          fi
+          echo >> "$notes"
+          echo "[下载安装与插件配对]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#下载安装)" >> "$notes"
+          cd dist
+          apk=Paste-android-arm64.apk
+          if [[ -s Paste-android-arm64-test.apk ]]; then
+            apk=Paste-android-arm64-test.apk
+            echo >> "$notes"
+            echo '本次 Android APK 采用临时测试签名，可能无法覆盖安装。请在切换签名前备份文库。' >> "$notes"
+          fi
+          files=(Paste-linux-x64.tar.gz "$apk" paste-connector-chrome.zip paste-connector-firefox.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Paste $GITHUB_REF_NAME" \
+            --notes-file "$notes" "${files[@]}" SHA256SUMS

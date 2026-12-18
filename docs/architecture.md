@@ -6,7 +6,7 @@
 
 ## 1. 总体系统架构（Flutter UI + Rust Core）
 
-采用 **UI 表现层（Flutter / Impeller）** 与 **跨平台核心引擎（Rust Workspace）** 彻底解耦的双层架构，通过 `flutter_rust_bridge` v2 连接：
+Flutter 负责界面和交互，Rust 工作区负责文库、同步和排版。[PasteFfiService](../app/lib/data/services/paste_ffi_service.dart) 通过 `dart:ffi` 调用 [paste_ffi](../rust/crates/paste_ffi/src/lib.rs) 导出的 C 接口。下文同时记录设计目标与实施计划，已交付功能及支持平台见 [README](../README.md)。
 
 ```mermaid
 flowchart TD
@@ -22,8 +22,8 @@ flowchart TD
         AUTH["OAuth2 / 系统剪贴板 / 相机 / 文件系统"]
     end
 
-    subgraph FFI["FFI 边界 (flutter_rust_bridge v2)"]
-        BRIDGE["异步调用 + 零拷贝 RGBA/Bytes 传递 + 状态事件 Stream"]
+    subgraph FFI["FFI 边界 (dart:ffi + C ABI)"]
+        BRIDGE["JSON 请求与响应 / RGBA 像素和附件字节"]
     end
 
     subgraph RUST["Rust Core 跨平台内核 (Cargo Workspace)"]
@@ -47,7 +47,7 @@ flowchart TD
 ```
 
 ### 为什么选择该架构
-- **单一核心逻辑**：CRDT 合并、SQLite 全文索引、Typst 离线编译、BibTeX/Zotero 解析、Google Drive 同步全部以纯 Rust 编写，编译为 Linux `.so`、Windows `.dll`、macOS `.dylib`、Android `arm64-v8a`/`x86_64` `.so`，五端行为 100% 一致。
+- Rust 工作区实现 CRDT 合并、SQLite 全文索引、Typst 离线编译、BibTeX/Zotero 解析和 Google Drive 同步。Linux 和 Android 从应用包加载 `libpaste_ffi.so`。
 - **Flutter 分层规范**：严格遵循 `lib/ui`（View + `ChangeNotifier` ViewModel）→ `lib/domain`（不可变领域模型与复杂 UseCase）→ `lib/data`（Repository + Rust FFI / 平台 Service），避免 UI 与数据逻辑耦合。
 
 ---
@@ -55,8 +55,9 @@ flowchart TD
 ## 2. 仓库与工程目录规划
 
 ```text
-/home/kuang/Desktop/Paste/
+Paste/
 ├── docs/                           # 架构与协议归档文档
+├── connector/                      # Chrome 与 Firefox 浏览器扩展
 ├── rust/                           # Rust Core Cargo Workspace
 │   ├── Cargo.toml
 │   └── crates/
@@ -66,7 +67,7 @@ flowchart TD
 │       ├── paste_typst/            # 离线 Typst/MiTeX/Hayagriva 渲染引擎与字体/缓存管理
 │       ├── paste_importer/         # PDF 元数据、DOI/arXiv 抓取、BibTeX、Zotero 迁移器
 │       ├── paste_sync/             # Google Drive REST v3 + OAuth2 PKCE + Append-Only 同步
-│       └── paste_ffi/              # flutter_rust_bridge 导出接口层
+│       └── paste_ffi/              # Rust 核心导出的 C 接口
 └── app/                            # Flutter 多端应用
     ├── pubspec.yaml
     ├── lib/
@@ -241,7 +242,7 @@ sequenceDiagram
 
 | 阶段 | 核心目标与交付物 | 关键验收标准 |
 | :--- | :--- | :--- |
-| **Phase 0：环境与骨架** | 安装 Rust / Flutter 工具链，初始化 `/home/kuang/Desktop/Paste` Git 仓库与 Cargo + Flutter 工程骨架，跑通 `flutter_rust_bridge` 首个调用与 Linux 桌面窗体。 | `cargo test` 通过；`flutter run -d linux` 启动并成功调用 Rust FFI。 |
+| **Phase 0 环境与骨架** | 安装 Rust / Flutter 工具链，初始化 Cargo 和 Flutter 工程，跑通 `dart:ffi` 调用与 Linux 桌面窗体。 | `cargo test` 通过，`flutter run -d linux` 启动并成功调用 Rust FFI。 |
 | **Phase 1A：文献与画布内核** | 完成 `paste_model`、`paste_crdt`（Loro `CatalogDoc` + `CanvasDoc`）、`paste_store`（SQLite + FTS5 + SHA-256 Blob）。 | 单元测试覆盖：多级合集树并发移动、一文多归属、三端并发修改无冲突 CRDT 合并、中英文 FTS5 毫秒级检索。 |
 | **Phase 1B：离线 Typst/MiTeX 引擎** | 完成 `paste_typst`：内嵌 `typst` + `typst-render` + 系统 CJK 字体 + `mitex` 公式桥接 + `hayagriva` 文献引用。 | 离线编译含复杂矩阵/定理/中文/引用的 Typst 块，单块耗时 <25ms，输出高清 RGBA 图像并通过单测。 |
 | **Phase 1C：Zotero 级文献库 UI 与导入器** | 完成三栏文献库界面（无限级合集树、多归属、标签、状态、星标、Saved Search、FTS5 检索）、PDF 拖入、DOI/arXiv 自动元数据抓取、BibTeX 导入导出与 `zotero.sqlite` 直连迁移。 | 可导入真实 PDF/BibTeX/Zotero 库，修改分类不复制 PDF 文件，检索与筛选秒级响应。 |

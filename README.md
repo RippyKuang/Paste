@@ -1,35 +1,170 @@
+<p align="center">
+  <img src="app/branding/paste_icon.svg" width="88" alt="Paste 图标">
+</p>
+
 # Paste
 
-Cross-platform, local-first academic literature management and **Unified Spatial Canvas** ("A3 paper printing a B5 paper") deep-reading workbench.
+**把论文、手写批注和公式笔记放在同一张画布上。** Paste 是一款本地优先的文献管理与 PDF 阅读工具。你可以在电脑上整理文献，用 Android 平板在论文旁推导公式，再把批注和补充页一起导出成 PDF。无需注册账号即可使用本地文库。
 
-Run `./scripts/run_linux.sh` to open Paste on Linux. To add Paste to the application menu and dock, run `./scripts/run_linux.sh --install-launcher`. The launcher opens the release build in this checkout.
+[下载应用和插件](https://github.com/RippyKuang/Paste/releases) · [环境配置](#环境配置) · [编译与运行](#编译与运行) · [浏览器插件](#浏览器插件) · [反馈问题](https://github.com/RippyKuang/Paste/issues)
 
-Choose **新建独立笔记** from the library's add menu (**+** on phones) to open an infinite canvas without a PDF. Notes inherit the current collection. Find them in **独立笔记** or search their titles and text. They stay out of BibTeX exports.
+## 功能
 
-In a paper or a fixed-size note, tap the **›＋** on the last page to open a new blank sheet. Tap the page number to insert a blank sheet before or after the current page, or choose **删除当前页**. Confirming removes that page and its annotations from the synced canvas. At least one page remains, and the PDF file stays unchanged. To enable pages in an infinite standalone note, select **设置 → 纸张大小 → 自定义宽高**.
+| 使用场景 | Paste 可以做什么 |
+| --- | --- |
+| 收集论文 | 导入本地 PDF、BibTeX 和 Zotero 文库，通过 DOI 或 arXiv 编号补全题录，也可以从 Chrome 或 Firefox 一键保存网页和论文。 |
+| 整理文库 | 使用多级彩色文件夹、标签和阅读状态管理文献。支持批量操作、最近阅读、回收站、全文检索和整库 BibTeX 导出。 |
+| 追踪引用 | 在「相关」面板查看当前文库内识别到的引用和被引关系，搜索并手动关联文献。 |
+| 阅读 PDF | 搜索正文、双击选词、高亮、添加批注和划词翻译。侧栏提供缩略图和可检索的文档目录，无书签时会尝试从文本和版式识别标题。 |
+| 写笔记 | 在 PDF 周围留出书写空间，或新建无 PDF 的独立笔记。支持压感手写、套索、图形、贴图，以及在文本框中直接编辑和预览 Markdown、Typst。 |
+| 编排与导出 | 插入空白页或外部 PDF，拖动排序，复制、剪切、删除、导出选中页。导出保留笔迹、高亮、图片和排版后的笔记，原始 PDF 保持不变。 |
+| 跨设备阅读 | 可选 Google Drive 或本地同步目录，按设备选择离线缓存策略。 |
 
-On desktop, hover over a drawing tool to see its shortcut. Use **P** for pen, **L** for lasso, **E** for eraser, **G** for shapes, **T** for text notes and **V** for pan and select. **H** selects the highlighter and **S** selects PDF text.
+![Paste 阅读器，左侧为文档目录，右侧为带有公式笔记的论文画布](docs/images/reader.png)
 
-Use **S** and drag across PDF text to highlight, add a margin note or copy. Click a highlight with **S** or **V** to change its color, open or add a margin note, or delete it with the trash icon, **Delete** or **Backspace**. Deleting a highlight keeps its note. **Esc** dismisses the selection.
+**第一次使用**　在文库打开「新建 / 导入条目」，选择「导入本地 PDF 文件…」或「新建独立笔记」。手机上用 `+` 打开菜单。在搜索栏输入 `未读/精读中 SLAM`，可以查找两种状态下匹配 SLAM 的条目。
 
-**Ctrl+Z** undoes canvas edits, including ink, highlights, notes and images. **Ctrl+Shift+Z** or **Ctrl+Y** redoes them. On macOS, use **⌘** in place of **Ctrl**. While typing in a note, the shortcuts act on the text. A new margin note and its highlight undo together.
+- 在电脑上用 `Ctrl` 加单击多选文献。阅读时按 `S` 选取正文，`P` 写字，`L` 套索，`E` 擦除，`T` 插入笔记，`V` 平移和选择。`Ctrl+F` 搜索正文，`Ctrl+Z` 撤销，`Ctrl+Shift+Z` 重做。
+- 在 Android 上长按条目进入多选，长按文件夹打开操作菜单。手写笔和单指可以使用不同工具，在「更多操作 → 设置 → 单指功能」中切换，双指平移和缩放。
+- 点击阅读器左上角的侧栏按钮可切换「文档目录」和「页面」。「页面」右上角的 `+` 用于插入外部 PDF，末页的 `›＋` 新建空白页。通过「更多操作 → 导出 PDF」保存批注副本。
 
-Open **⋮ → 导出 PDF** to save an annotated copy in the current page order. The export includes the paper background, original pages, blank sheets, ink, highlights, images and typeset notes. Infinite sheets fit their contents with a 24 pt margin. The original document stays unchanged.
+## 下载安装
 
-To delete a paper or note, select it and click the trash icon or press **Delete**. On phones, tap the trash icon on the card. Confirm to move it to **回收站**, where you can restore it with its annotations or permanently remove the entry. Paste leaves the original PDF and Zotero library untouched. Zotero sync skips the source keys of permanently removed entries.
+从 [GitHub Releases](https://github.com/RippyKuang/Paste/releases) 下载对应文件。直接使用发行包无需安装 Flutter、Rust 或 Node.js。
 
-On Android, swipe a paper row to scroll and long-press a tablet row to drag it to a collection. The reader keeps drawing tools above the page. Tap the current tool for pen width, pressure, selection, erasing, shapes or text. Tap the color circle for presets and custom colors. The pen writes and one finger erases by default. Open **更多操作 → 设置 → 单指功能** to switch to panning or the selected tool. Two fingers pan and zoom.
+| 文件 | 使用方式 |
+| --- | --- |
+| `Paste-linux-x64.tar.gz` | 在 Linux x86-64 上解压后执行 `./Paste/paste_app`。请保留同目录下的 `lib/`、`data/` 和 `share/`。 |
+| `Paste-android-arm64*.apk` | 适用于 Android 8.0 及以上的 ARM64 设备。`-test.apk` 使用临时测试签名，跨版本可能无法覆盖安装。切换签名前请先备份文库。 |
+| `paste-connector-chrome.zip`、`paste-connector-firefox.zip` | 按下方[浏览器插件](#浏览器插件)说明载入，并与同一台电脑上的 Paste 配对。 |
+| `SHA256SUMS` | 在下载目录运行 `sha256sum --ignore-missing -c SHA256SUMS`，核对已下载文件。 |
 
-## Architecture
+Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。当前发布目标为 Linux x64 和 Android ARM64。仓库还包含 Windows 和 macOS 工程，未提供这两个平台的验证包。
 
-- **UI Layer (`app/`)**: Flutter (Linux, Windows, macOS, Android Tablet & Phone) using MVVM + Repository pattern and `pdfrx` (PDFium).
-- **Core Engine (`rust/`)**: Rust workspace exposed via `flutter_rust_bridge` v2:
-  - `paste_model`: Canonical domain models, page-anchored A3/B5 coordinate math, and R-Tree spatial queries.
-  - `paste_crdt`: Loro CRDT (`CatalogDoc` with Moveable Tree collections + per-paper `CanvasDoc` with Fugue Text CRDT and atomic binary vector strokes).
-  - `paste_store`: Local-first SQLite + FTS5 projection cache, SHA-256 content-addressed blob storage, and open-format exporter.
-  - `paste_typst`: Offline native embedded `typst` + `typst-render` + `mitex` (LaTeX-to-Typst) + `hayagriva` (bibliography) engine with OS CJK font discovery.
-  - `paste_importer`: PDF metadata / DOI / arXiv enrichment, BibTeX import/export, and Zotero `zotero.sqlite` importer.
-  - `paste_sync`: Local-first Google Drive (`drive.file`) append-only sync protocol (Phase 2).
-  - `paste_ffi`: `flutter_rust_bridge` facade.
+## 环境配置
 
-See [docs/architecture.md](docs/architecture.md) for the complete architecture, CRDT schema, coordinate system, and sync specification.
+以下步骤在 Ubuntu 24.04 x86-64 上验证。除非另有说明，命令从仓库根目录执行。
+
+### 基础工具
+
+```bash
+sudo apt update
+sudo apt install -y git curl unzip xz-utils zip build-essential clang cmake \
+  ninja-build pkg-config libgtk-3-dev libglib2.0-dev desktop-file-utils \
+  fonts-noto-cjk libgdk-pixbuf2.0-bin librsvg2-common
+
+git clone https://github.com/RippyKuang/Paste.git
+cd Paste
+```
+
+安装 [Flutter SDK](https://docs.flutter.dev/install) 和 [Rustup](https://rustup.rs/)，将 `flutter`、`cargo`、`rustup` 加入 `PATH`。发布构建使用 Flutter 3.50.3（Dart 3.14.3）和 Rust 1.100.1。Flutter 自带 Dart，应用内置 Typst 和英汉词典。
+
+```bash
+flutter --version
+flutter config --enable-linux-desktop
+flutter doctor -v
+rustup toolchain install 1.100.1 --profile minimal
+rustup override set 1.100.1
+(cd app && flutter pub get)
+```
+
+仅构建浏览器插件时，安装 [Node.js](https://nodejs.org/) 20 或更高版本、`zip`、`libgdk-pixbuf2.0-bin` 和 `librsvg2-common` 即可，然后跳到[插件打包](#插件打包)。
+
+### Android 工具链
+
+构建 Android 版还需要 JDK 21、[Android SDK 及命令行工具](https://developer.android.com/studio)。以下命令假设 SDK 位于 `$HOME/Android/Sdk`。如使用其他路径，请修改 `ANDROID_HOME`。
+
+```bash
+sudo apt install -y openjdk-21-jdk
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+flutter doctor --android-licenses
+rustup target add aarch64-linux-android
+flutter doctor -v
+```
+
+## 编译与运行
+
+### Linux
+
+```bash
+# 编译 Rust 核心并启动 Flutter 调试版
+./scripts/run_linux.sh
+```
+
+构建可直接运行的发布目录时，先构建 Rust 动态库，Linux 的 CMake 配置会将它复制到应用包内。
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --release -p paste_ffi
+(cd app && flutter build linux --release)
+./app/build/linux/x64/release/bundle/paste_app
+```
+
+运行 `./scripts/run_linux.sh --install-launcher` 可构建发布版并添加到当前用户的应用菜单。启动器指向本仓库中的构建目录，移动目录或清理构建文件后需要重新生成。
+
+### Android
+
+```bash
+# 交叉编译 ARM64 核心并构建 APK
+./scripts/build_android_apk.sh --rebuild-rust
+adb install -r app/build/app/outputs/flutter-apk/app-release.apk
+```
+
+安装后在设备上打开 Paste。开发调试时，连接开启 USB 调试的设备，运行 `flutter devices`，再执行 `(cd app && flutter run -d 设备ID)`。首次运行或修改 Rust 后要重新生成对应 ABI 的原生库。使用 x86-64 模拟器时，先执行以下命令。
+
+```bash
+rustup target add x86_64-linux-android
+./scripts/build_android_rust.sh all
+```
+
+本地 APK 默认使用开发机的调试签名。发行签名与版本发布流程见[发布指南](docs/releasing.md)。
+
+## 浏览器插件
+
+Paste Connector 支持桌面 Chrome 和 Firefox。导入时会读取当前页面的题录，尝试附加同站 PDF，并根据已有文件夹、主题和已归档文献在本机推荐分类。可以改选分类或关闭自动分类。
+
+### 插件打包
+
+已下载插件 ZIP 的用户可以直接进行安装。从源码打包时无需 `npm install`。
+
+```bash
+node --test connector/test/*.test.js
+node connector/build.js
+```
+
+输出位于 `app/build/connector/`，包含 `chrome/`、`firefox/` 和两个独立 ZIP。建议将插件放到构建目录外长期保留，避免 `flutter clean` 清除已载入的文件。
+
+### 安装与配对
+
+1. **Chrome**　解压 Chrome 包，打开 `chrome://extensions`，开启「开发者模式」，点「加载已解压的扩展程序」，选择含 `manifest.json` 的目录。
+2. **Firefox 142+**　打开 `about:debugging#/runtime/this-firefox`，选择「临时载入附加组件」，打开 Firefox 包或解压后的 `manifest.json`。当前包未签名，重启浏览器后需重新载入。
+3. **连接 Paste**　在同一台电脑上启动 Paste，打开「新建 / 导入条目 → 浏览器扩展… → 开启并配对」。保持窗口打开，点击浏览器中的 Paste 图标，输入 8 位配对码，选择「配对并导入」。配对码 5 分钟内有效，每个浏览器单独配对。
+4. **保存文献**　打开论文详情页或在线 PDF，点击图标或按 `Alt+P`。扩展通过 `127.0.0.1:24196` 连接桌面程序。附件下载失败时仍可保留题录，详情见[插件说明](connector/README.md)。
+
+## 数据与联网行为
+
+- 文库默认保存在系统应用支持目录的 `paste_vault/`。迁移前请退出程序并备份整个目录，保留原始 PDF、批注和附件。
+- 通过 DOI、arXiv 编号检索元数据会访问 Crossref 或 arXiv。无文本层的扫描件无法直接进行正文搜索或自动目录识别。
+- 划词翻译默认优先查询内置英汉词典。在自动模式下，句子及未命中的词会发送给 Google 翻译。可在阅读器「设置 → 划词翻译」中选「仅离线」或关闭。
+- 同步可选本地云盘目录或 Google Drive。使用 Google Drive 时，在自己的 Google Cloud 项目中启用 Drive API，创建桌面应用 OAuth 客户端，再在 Paste 同步设置中填写客户端信息并完成浏览器授权。请勿提交客户端密钥、令牌或文库文件。
+
+## 开发与测试
+
+Flutter 界面位于 [app/](app/)，通过 Dart FFI 调用 [Rust 工作区](rust/)。[connector/](connector/) 存放扩展源码。更多背景见[架构设计](docs/architecture.md)。
+
+```bash
+cargo test --manifest-path rust/Cargo.toml --workspace --locked
+cargo build --manifest-path rust/Cargo.toml --release --locked -p paste_ffi
+(cd app && flutter analyze && flutter test)
+node --test connector/test/*.test.js
+```
+
+Flutter 集成测试会加载 `libpaste_ffi.so`。如使用自定义构建目录，可以将 `PASTE_FFI_LIB` 设置为动态库的绝对路径。提交 [Issue](https://github.com/RippyKuang/Paste/issues) 时请附系统、版本、复现步骤和脱敏后的日志。提交改动时请一并提供相关测试。
+
+## 许可证与致谢
+
+仓库目前尚未指定 Paste 项目的许可证。随应用分发的离线词典来自 [ECDICT](https://github.com/skywind3000/ECDICT)，其 [MIT 许可](app/assets/dictionary/LICENSE) 适用于该词典。重建词典的方法见 [build_dictionary.py](scripts/build_dictionary.py)。

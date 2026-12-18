@@ -5,7 +5,7 @@ export PATH="$HOME/.cargo/bin:$HOME/development/flutter/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "==> [1/2] Building Rust Core (paste_ffi release)..."
-(cd "$ROOT_DIR/rust" && cargo build --release -p paste_ffi)
+(cd "$ROOT_DIR/rust" && cargo build --locked --release -p paste_ffi)
 
 cd "$ROOT_DIR/app"
 if [[ "${1:-}" == "--install-launcher" ]]; then

@@ -95,7 +95,7 @@ build_abi() {
     export "RANLIB_${triple//-/_}=$ranlib"
     export "CARGO_TARGET_${env_triple}_LINKER=$cc"
     export "CARGO_TARGET_${env_triple}_AR=$ar"
-    cargo build --release --target "$triple" -p paste_ffi
+    cargo build --locked --release --target "$triple" -p paste_ffi
   )
 
   local src_so="$RUST_DIR/target/$triple/release/libpaste_ffi.so"

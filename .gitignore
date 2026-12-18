@@ -20,12 +20,21 @@ app/android/app/debug/
 app/android/app/profile/
 app/android/app/release/
 app/android/app/src/main/jniLibs/
+connector/node_modules/
+/dist/
 
 # Local vaults, test fixtures & secrets
 *.db
 *.db-wal
 *.db-shm
 .env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p12
+key.properties
+paste_vault/
 credentials.json
 token.json
 sync_auth.json
