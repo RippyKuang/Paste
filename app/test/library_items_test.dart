@@ -110,6 +110,60 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Unused tags can be managed without filtering out the library', (
+    tester,
+  ) async {
+    await repo.upsertItem(const LiteratureItem(id: 'paper', title: 'Paper'));
+    await repo.upsertItem(
+      const LiteratureItem(
+        id: 'note',
+        title: 'Notebook',
+        itemType: ItemType.note,
+      ),
+    );
+    for (final id in ['unused', 'used', 'handwriting']) {
+      await repo.upsertTag(TagModel(id: id, name: id));
+    }
+    await repo.setItemTag('paper', 'used', attached: true);
+    await repo.setItemTag('note', 'handwriting', attached: true);
+    await showLibrary(tester, const Size(1280, 800));
+    expect(find.text('unused'), findsNothing);
+    expect(find.text('handwriting'), findsOneWidget);
+    await tap(tester, find.byTooltip('显示未使用的标签'));
+    await tap(tester, find.text('unused'));
+    expect(library.items, hasLength(2));
+    await tester.tap(
+      find.text('unused'),
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('删除标签'));
+    expect(find.text('unused'), findsNothing);
+    expect(library.hasUnusedTags, isFalse);
+
+    await tap(tester, find.text('used'));
+    expect(library.items.single.id, 'paper');
+    await repo.deleteItem('paper');
+    await library.reloadSilently();
+    await tester.pumpAndSettle();
+    expect(library.selectedTagIds, isEmpty);
+    expect(find.text('used'), findsNothing);
+    expect(library.items.single.id, 'note');
+    await repo.restoreItem('paper');
+    await library.reloadSilently();
+    await tester.pumpAndSettle();
+    expect(find.text('used'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    closeVault();
+    openVault();
+    await library.reloadSilently();
+    expect(
+      library.tags.map((t) => t.id),
+      unorderedEquals(['used', 'handwriting']),
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
   for (final (platform, width) in [
     (TargetPlatform.android, 390.0),
     (TargetPlatform.android, 820.0),

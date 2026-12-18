@@ -380,7 +380,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 child: vm.filteredTags.isEmpty
                     ? Center(
                         child: Text(
-                          vm.tags.isEmpty ? '暂无标签' : '无匹配标签',
+                          vm.tags.isEmpty
+                              ? '暂无标签'
+                              : vm.tagFilterQuery.trim().isEmpty
+                              ? '暂无使用中的标签'
+                              : '无匹配标签',
                           style: const TextStyle(
                             fontSize: 13,
                             color: PasteColors.inkMuted,
@@ -392,7 +396,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         filterToken: (tag) => _ZoteroTagToken(
                           tag: tag,
                           selected: vm.selectedTagIds.contains(tag.id),
-                          onTap: () => vm.toggleTagFilter(tag.id),
+                          onTap: vm.isTagUsed(tag.id)
+                              ? () => vm.toggleTagFilter(tag.id)
+                              : null,
                           onSecondaryTap: (pos) =>
                               _showTagContextMenu(pos, tag),
                         ),
@@ -435,6 +441,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ),
                     const SizedBox(width: 2),
+                    if (vm.hasUnusedTags)
+                      _ZoteroIconButton(
+                        icon: vm.showUnusedTags
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 17,
+                        active: vm.showUnusedTags,
+                        tooltip: vm.showUnusedTags ? '隐藏未使用的标签' : '显示未使用的标签',
+                        onTap: () => vm.setShowUnusedTags(!vm.showUnusedTags),
+                      ),
                     _ZoteroIconButton(
                       icon: Icons.add_rounded,
                       size: 19,
@@ -1959,6 +1975,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
     if (ok == true && ctrl.text.trim().isNotEmpty) {
       await vm.createTag(ctrl.text.trim(), '#2563EB');
+      if (mounted) vm.setShowUnusedTags(true);
     }
   }
 
@@ -2253,7 +2270,7 @@ class _ZoteroTagToken extends StatelessWidget {
 
   final TagModel tag;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final void Function(Offset globalPos) onSecondaryTap;
 
   @override
@@ -2271,7 +2288,11 @@ class _ZoteroTagToken extends StatelessWidget {
           tag.name,
           style: TextStyle(
             fontSize: 13,
-            color: selected ? Colors.white : PasteColors.ink,
+            color: selected
+                ? Colors.white
+                : onTap == null
+                ? PasteColors.inkMuted
+                : PasteColors.ink,
             fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
           ),
         ),

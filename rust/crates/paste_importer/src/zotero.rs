@@ -628,14 +628,14 @@ fn run_zotero_migration(
         }
     }
 
-    let mut ztags: Vec<(i64, String)> = Vec::new();
+    let mut ztags: HashMap<i64, String> = HashMap::new();
     if table_exists(&conn, "tags") {
         let mut stmt = conn.prepare("SELECT tagID, COALESCE(CAST(name AS TEXT), '') FROM tags")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
             let (ztid, name) = row?;
             let trimmed = name.trim().to_string();
             if !trimmed.is_empty() && used_ztag_ids.contains(&ztid) {
-                ztags.push((ztid, trimmed));
+                ztags.insert(ztid, trimmed);
             }
         }
     }
@@ -754,34 +754,13 @@ fn run_zotero_migration(
             }
         }
 
-        // 5b. Deduplicate & insert tags
+        // 5b. Index existing tags. Only create a tag once a live paper needs it.
         let existing_tags = catalog.list_tags();
         let mut tag_by_name: HashMap<String, String> = HashMap::new();
         for t in &existing_tags {
             tag_by_name.insert(t.name.trim().to_lowercase(), t.id.clone());
         }
-        let mut tag_id_map: HashMap<i64, String> = HashMap::new();
-        for (ztid, name) in ztags {
-            if catalog.removed_zotero_tag(&name) {
-                continue;
-            }
-            let norm = name.trim().to_lowercase();
-            let paste_tag_id = if let Some(existing_id) = tag_by_name.get(&norm) {
-                existing_id.clone()
-            } else {
-                let tag = Tag {
-                    id: new_id(),
-                    name: name.clone(),
-                    color: "#64748B".into(),
-                };
-                catalog.upsert_tag(&tag)?;
-                summary.tags_imported += 1;
-                mutated = true;
-                tag_by_name.insert(norm, tag.id.clone());
-                tag.id
-            };
-            tag_id_map.insert(ztid, paste_tag_id);
-        }
+        ztags.retain(|_, name| !catalog.removed_zotero_tag(name));
 
         // 5c. Pre-index existing items for fast idempotent matching
         let mut existing_items = catalog.list_items()?;
@@ -876,12 +855,25 @@ fn run_zotero_migration(
                 .into_iter()
                 .filter_map(|zcid| col_id_map.get(&zcid).cloned())
                 .collect();
-            let mut incoming_tag_ids: Vec<String> = raw_item_tags
-                .remove(&zitem.ziid)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|ztid| tag_id_map.get(&ztid).cloned())
-                .collect();
+            let mut incoming_tag_ids = Vec::new();
+            for ztid in raw_item_tags.remove(&zitem.ziid).unwrap_or_default() {
+                let Some(name) = ztags.get(&ztid) else { continue };
+                let key = name.to_lowercase();
+                if let Some(id) = tag_by_name.get(&key) {
+                    incoming_tag_ids.push(id.clone());
+                } else {
+                    let tag = Tag {
+                        id: new_id(),
+                        name: name.clone(),
+                        color: "#64748B".into(),
+                    };
+                    catalog.import_zotero_tag(&tag)?;
+                    summary.tags_imported += 1;
+                    mutated = true;
+                    tag_by_name.insert(key, tag.id.clone());
+                    incoming_tag_ids.push(tag.id);
+                }
+            }
 
             let pdf_candidate = zitem
                 .standalone_pdf
@@ -1037,6 +1029,105 @@ user_pref("extensions.zotero.baseAttachmentPath", "/home/researcher/Papers\\PDFs
             parsed.base_attachment_path.as_deref(),
             Some("/home/researcher/Papers\\PDFs")
         );
+    }
+
+    fn zotero_tags_db(source: &Path) -> Result<Connection> {
+        fs::create_dir(source)?;
+        let db = Connection::open(source.join("zotero.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT, parentCollectionID INTEGER);
+             CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+             CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+             CREATE TABLE itemTags (itemID INTEGER, tagID INTEGER);
+             INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn missing_papers_do_not_recreate_tags_on_startup() -> Result<()> {
+        let dir = tempdir()?;
+        let source = dir.path().join("zotero");
+        let db = zotero_tags_db(&source)?;
+        db.execute_batch(
+            "INSERT INTO tags VALUES (1, 'Only purged'), (2, 'Only trashed'), (3, 'Shared');
+             INSERT INTO items VALUES (10, 1, 'PAPER010'), (20, 1, 'PAPER020'), (30, 1, 'PAPER030');",
+        )?;
+        let path = dir.path().join("desktop");
+        let desktop = PasteVault::open(&path)?;
+        let import = |v: &PasteVault| import_zotero_data_dir_with_base(v, &source, None);
+        import(&desktop)?;
+        let papers = desktop.list_all_items()?;
+        let id = |key: &str| {
+            &papers.iter().find(|p| p.extra_bibtex.contains(key)).unwrap().id
+        };
+        desktop.delete_item(id("PAPER010"))?;
+        desktop.permanent_delete_item(id("PAPER010"))?;
+        desktop.delete_item(id("PAPER020"))?;
+        drop(desktop);
+        db.execute_batch("INSERT INTO itemTags VALUES (10,1), (20,2), (10,3), (30,3);")?;
+        let desktop = PasteVault::open(&path)?;
+        assert_eq!(import(&desktop)?.tags_imported, 1);
+        let tags = desktop.list_tags();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "Shared");
+        assert_eq!(
+            desktop.get_item(id("PAPER030"))?.unwrap().tag_ids,
+            [tags[0].id.clone()]
+        );
+        assert_eq!(import(&desktop)?.tags_imported, 0);
+        desktop.restore_item(id("PAPER020"))?;
+        assert_eq!(import(&desktop)?.tags_imported, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_zotero_import_cannot_restore_a_deleted_tag() -> Result<()> {
+        let dir = tempdir()?;
+        let source = dir.path().join("zotero");
+        let db = zotero_tags_db(&source)?;
+        db.execute_batch(
+            "INSERT INTO tags VALUES (1, 'Robot');
+             INSERT INTO items VALUES (10, 1, 'PAPER010');",
+        )?;
+        let path = dir.path().join("desktop");
+        let desktop = PasteVault::open(&path)?;
+        let peer = PasteVault::open(dir.path().join("peer"))?;
+        let import = |v: &PasteVault| import_zotero_data_dir_with_base(v, &source, None);
+        import(&desktop)?;
+        peer.import_catalog_bytes(&desktop.export_catalog_snapshot()?)?;
+        db.execute_batch("INSERT INTO itemTags VALUES (10,1);")?;
+        // Two offline imports give the same Zotero tag different local IDs.
+        import(&desktop)?;
+        import(&peer)?;
+        let old = peer.export_catalog_snapshot()?;
+        let tag_id = desktop.list_tags()[0].id.clone();
+        assert_ne!(tag_id, peer.list_tags()[0].id);
+        desktop.delete_tag(&tag_id)?;
+        desktop.import_catalog_bytes(&old)?;
+        drop(desktop);
+
+        let desktop = PasteVault::open(&path)?;
+        assert_eq!(import(&desktop)?.tags_imported, 0);
+        peer.import_catalog_bytes(&desktop.export_catalog_snapshot()?)?;
+        for v in [&desktop, &peer] {
+            assert!(v.list_tags().is_empty());
+            assert!(v.list_all_items()?[0].tag_ids.is_empty());
+        }
+        // A user can still deliberately create a fresh tag of the same name.
+        let new = desktop.upsert_tag(Tag {
+            name: "robot".into(),
+            id: String::new(),
+            color: "#00AABB".into(),
+        })?;
+        peer.import_catalog_bytes(&desktop.export_catalog_snapshot()?)?;
+        assert_eq!(peer.list_tags().len(), 1);
+        assert_eq!(peer.list_tags()[0].id, new.id);
+        peer.delete_tag(&new.id)?;
+        desktop.import_catalog_bytes(&peer.export_catalog_snapshot()?)?;
+        assert!(desktop.list_tags().is_empty());
+        Ok(())
     }
 
     #[test]

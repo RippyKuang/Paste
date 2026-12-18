@@ -194,6 +194,8 @@ void main() {
         if (width < 1040) {
           await tap(tester, find.byIcon(Icons.menu));
         }
+        expect(find.text('SecondTag'), findsNothing);
+        await tap(tester, find.byTooltip('显示未使用的标签'));
         await tester.longPress(find.text('SecondTag').last);
         await tester.pumpAndSettle();
         expect(vm.selectedTagIds, isEmpty);

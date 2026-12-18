@@ -49,6 +49,16 @@ class LibraryViewModel extends ChangeNotifier {
 
   List<TagModel> _tags = const [];
   List<TagModel> get tags => _tags;
+  Set<String> _usedTagIds = const {};
+  bool isTagUsed(String id) => _usedTagIds.contains(id);
+  bool get hasUnusedTags => _tags.any((t) => !isTagUsed(t.id));
+  bool _showUnusedTags = false;
+  bool get showUnusedTags => _showUnusedTags;
+
+  void setShowUnusedTags(bool value) {
+    _showUnusedTags = value && hasUnusedTags;
+    notifyListeners();
+  }
 
   List<SmartFilterModel> _smartFilters = const [];
   List<SmartFilterModel> get smartFilters => _smartFilters;
@@ -84,8 +94,10 @@ class LibraryViewModel extends ChangeNotifier {
 
   List<TagModel> get filteredTags {
     final q = _tagFilterQuery.trim().toLowerCase();
-    if (q.isEmpty) return _tags;
-    return _tags.where((t) => t.name.toLowerCase().contains(q)).toList();
+    return _tags.where((t) {
+      if (!_showUnusedTags && !isTagUsed(t.id)) return false;
+      return q.isEmpty || t.name.toLowerCase().contains(q);
+    }).toList();
   }
 
   LibrarySearch _search = LibrarySearch.empty;
@@ -197,6 +209,11 @@ class LibraryViewModel extends ChangeNotifier {
     }
     _allItems = await _repo.queryItems(const FilterQuery());
     _byId = {for (final item in _allItems) item.id: item};
+    // Use the whole live library, independent of search and folder filters.
+    // A remote deletion must also release a now invisible selection.
+    _usedTagIds = _allItems.expand((item) => item.tagIds).toSet();
+    _selectedTagIds.retainAll(_usedTagIds);
+    if (!hasUnusedTags) _showUnusedTags = false;
     _trashedItems = await _repo.listTrashedItems();
     await _runCurrentQuery(refreshLinks: true);
     onCatalogReloaded?.call(_allItems);

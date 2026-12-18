@@ -419,11 +419,20 @@ impl CatalogCrdt {
     // ---- Tags ----
 
     pub fn upsert_tag(&self, tag: &Tag) -> Result<()> {
+        self.write_tag(tag, true)
+    }
+
+    pub fn import_zotero_tag(&self, tag: &Tag) -> Result<()> {
+        self.write_tag(tag, false)
+    }
+
+    fn write_tag(&self, tag: &Tag, manual: bool) -> Result<()> {
         let tags = self.doc.get_map("tags");
         let entry = tags.ensure_mergeable_map(&tag.id)?;
         entry.insert("id", tag.id.as_str())?;
         entry.insert("name", tag.name.as_str())?;
         entry.insert("color", tag.color.as_str())?;
+        entry.insert("manual", manual)?;
         self.doc.commit();
         Ok(())
     }
@@ -470,13 +479,23 @@ impl CatalogCrdt {
 
     pub fn list_tags(&self) -> Vec<Tag> {
         let tags = self.doc.get_map("tags");
+        let removed = self.doc.get_map("removed_zotero_tags");
         let mut out = Vec::new();
         if let LoroValue::Map(m) = tags.get_deep_value() {
             for (k, v) in m.iter() {
                 if let LoroValue::Map(tmap) = v {
+                    let id = val_str(tmap.get("id")).unwrap_or_else(|| k.clone());
+                    let name = val_str(tmap.get("name")).unwrap_or_default();
+                    // Offline imports (including older snapshots) can assign
+                    // another ID to a removed name. Keep explicit user tags.
+                    if val_bool(tmap.get("manual")) != Some(true)
+                        && removed.get(&name.trim().to_lowercase()).is_some()
+                    {
+                        continue;
+                    }
                     out.push(Tag {
-                        id: val_str(tmap.get("id")).unwrap_or_else(|| k.clone()),
-                        name: val_str(tmap.get("name")).unwrap_or_default(),
+                        id,
+                        name,
                         color: val_str(tmap.get("color")).unwrap_or_else(|| "#64748B".into()),
                     });
                 }
