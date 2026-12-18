@@ -24,7 +24,7 @@ impl IndexDb {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let db = Self {
+        let mut db = Self {
             conn,
             citation_catalog: Default::default(),
             pdf_positions: HashMap::new(),
@@ -33,8 +33,23 @@ impl IndexDb {
         Ok(db)
     }
 
-    fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch(
+    fn migrate(&mut self) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Note IDs are keys in a single canvas, not in the entire vault. Older
+        // databases made block_id alone the primary key, so two independent
+        // canvases (e.g. two demo papers) could stop a sync halfway through.
+        let legacy_notes: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes_index')
+                           WHERE name = 'item_id' AND pk = 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        if legacy_notes {
+            tx.execute_batch("ALTER TABLE notes_index RENAME TO notes_index_legacy;")?;
+        }
+        tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS collections (
                 id TEXT PRIMARY KEY,
@@ -115,14 +130,14 @@ impl IndexDb {
             CREATE INDEX IF NOT EXISTS idx_doc_links_dst ON doc_links(dst_item_id);
 
             CREATE TABLE IF NOT EXISTS notes_index (
-                block_id TEXT PRIMARY KEY,
                 item_id TEXT NOT NULL,
+                block_id TEXT NOT NULL,
                 page_index INTEGER NOT NULL,
                 format TEXT NOT NULL,
                 content TEXT NOT NULL,
-                updated_at INTEGER NOT NULL DEFAULT 0
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (item_id, block_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_notes_item ON notes_index(item_id);
 
             CREATE TABLE IF NOT EXISTS pdf_text_pages (
                 item_id TEXT NOT NULL,
@@ -194,6 +209,16 @@ impl IndexDb {
             );
             "#,
         )?;
+        if legacy_notes {
+            // Copy by name. FTS5 already stores both IDs and sync watermarks
+            // must survive the upgrade so an interrupted pull can resume.
+            tx.execute_batch(
+                "INSERT INTO notes_index (item_id, block_id, page_index, format, content, updated_at)
+                 SELECT item_id, block_id, page_index, format, content, updated_at FROM notes_index_legacy;
+                 DROP TABLE notes_index_legacy;",
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -917,5 +942,49 @@ fn intersect_set(target: &mut Option<HashSet<String>>, next: HashSet<String>) {
         None => {
             *target = Some(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_existing_notes_without_resetting_sync_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local_index.db");
+        let old = Connection::open(&path)?;
+        old.execute_batch(
+            "CREATE TABLE notes_index (
+                block_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, page_index INTEGER NOT NULL,
+                format TEXT NOT NULL, content TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_notes_item ON notes_index(item_id);
+             INSERT INTO notes_index VALUES ('shared', 'first', 3, 'typst', 'original', 12);
+             CREATE TABLE sync_seen_files (rel_path TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO sync_seen_files VALUES ('sync/catalog/ops_1.loro', 42);",
+        )?;
+        drop(old);
+
+        let db = IndexDb::open(&path)?;
+        db.conn.execute(
+            "INSERT INTO notes_index (item_id, block_id, page_index, format, content)
+             VALUES ('second', 'shared', 0, 'markdown', 'another')",
+            [],
+        )?;
+        drop(db);
+
+        let db = IndexDb::open(&path)?;
+        assert!(db.has_seen_remote_file("sync/catalog/ops_1.loro")?);
+        let count: i64 = db.conn.query_row(
+            "SELECT count(*) FROM notes_index WHERE block_id = 'shared'
+             AND ((item_id = 'first' AND page_index = 3 AND format = 'typst'
+                   AND content = 'original' AND updated_at = 12)
+               OR (item_id = 'second' AND content = 'another'))",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 2);
+        Ok(())
     }
 }

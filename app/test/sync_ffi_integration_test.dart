@@ -33,6 +33,60 @@ void main() {
   });
 
   test(
+    'Sync keeps identical note IDs on different canvases independent',
+    () async {
+      final root = await Directory.systemTemp.createTemp('paste_note_ids_');
+      addTearDown(() => root.delete(recursive: true));
+      final config = SyncConfigModel(
+        mode: SyncMode.localDir,
+        localDirPath: '${root.path}/shared',
+        blobCachePolicy: BlobCachePolicy.full,
+      );
+
+      // Old installations seeded separate papers with the same fixed note IDs.
+      Future<String> seedAndSync(String device) async {
+        final ffi = PasteFfiService.open('${root.path}/$device');
+        try {
+          final item = await LibraryRepository(ffi: ffi).seedDemoWorkspace();
+          final sync = SyncRepository(ffi: ffi);
+          await sync.saveConfig(config);
+          await sync.runSyncBlocking();
+          return item.id;
+        } finally {
+          ffi.dispose();
+        }
+      }
+
+      final first = await seedAndSync('desktop');
+      final second = await seedAndSync('laptop');
+      expect(first, isNot(second));
+
+      final tablet = PasteFfiService.open('${root.path}/tablet');
+      addTearDown(tablet.dispose);
+      final sync = SyncRepository(ffi: tablet);
+      final library = LibraryRepository(ffi: tablet);
+      final canvas = CanvasRepository(ffi: tablet);
+      await sync.saveConfig(config);
+      await sync.runSyncBlocking();
+      Future<void> checkHits(List<String> items) async {
+        // Short queries use SQLite LIKE. Longer queries use the FTS5 index.
+        for (final query in ['备忘', '推导备忘']) {
+          final hits = await library.fullTextSearch(query);
+          expect(hits.map((hit) => hit.itemId), unorderedEquals(items));
+          expect(hits.every((hit) => hit.blockId == 'demo_note_typst'), isTrue);
+        }
+      }
+
+      await checkHits([first, second]);
+      await canvas.deleteNote(first, 'demo_note_typst');
+      await sync.runSyncBlocking();
+      await checkHits([second]);
+      final other = await canvas.loadCanvas(second);
+      expect(other.notes.map((note) => note.id), contains('demo_note_typst'));
+    },
+  );
+
+  test(
     'End-to-end Dart <-> Rust FFI multi-device incremental sync & concurrent CRDT merge',
     () async {
       final rootDir = await Directory.systemTemp.createTemp(
