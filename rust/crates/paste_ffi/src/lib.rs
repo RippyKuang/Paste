@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use paste_importer::{
     attach_pdf_to_item, create_items_by_identifier, detect_zotero_data_dir, export_bibtex,
-    fetch_by_arxiv, fetch_by_doi, import_pdf_to_vault, import_zotero_data_dir, parse_bibtex,
+    import_pdf_to_vault, import_zotero_data_dir, parse_bibtex,
 };
 use paste_model::{
     DocLink, FilterQuery, Highlight, ImageBlock, Item, NoteBlock, ReadingStatus, SheetConfig,
@@ -80,6 +80,15 @@ impl PasteEngine {
             }
 
             // ---- Literature Items ----
+            "record_read" => {
+                let id = req_str(&args, "id")?;
+                self.vault.with_index(|index| index.record_read(id))?;
+                Ok(json!(true))
+            }
+            "recent_item_ids" => {
+                let ids = self.vault.with_index(|index| index.recent_item_ids())?;
+                Ok(json!(ids))
+            }
             "query_items" => {
                 let filter: FilterQuery = if args.is_null() || args.as_object().map(|o| o.is_empty()).unwrap_or(false) {
                     FilterQuery::default()
@@ -212,8 +221,19 @@ impl PasteEngine {
                 let item_id = req_str(&args, "itemId")?;
                 Ok(serde_json::to_value(self.vault.get_item_links(item_id))?)
             }
+            "library_citations" => {
+                let mut args = args;
+                let texts = serde_json::from_value(args["texts"].take())?;
+                Ok(serde_json::to_value(self.vault.library_citations(texts)?)?)
+            }
 
             // ---- Importers & Academic Metadata ----
+            "save_browser_capture" => {
+                let article = serde_json::from_value(args["article"].clone())?;
+                let pdf = args.get("pdfPath").and_then(Value::as_str).map(std::path::Path::new);
+                let saved = paste_importer::browser::save_capture(&self.vault, article, pdf)?;
+                Ok(serde_json::to_value(saved)?)
+            }
             "import_pdf" => {
                 let path = req_str(&args, "path")?;
                 let collection_ids: Vec<String> = args
@@ -228,28 +248,15 @@ impl PasteEngine {
                     import_pdf_to_vault(&self.vault, path, collection_ids, fetch_online)?;
                 Ok(json!({ "item": item, "pages": pages }))
             }
-            "enrich_by_doi" => {
+            "enrich_by_doi" | "enrich_by_arxiv" | "retrieve_metadata" => {
                 let item_id = req_str(&args, "itemId")?;
-                let doi = req_str(&args, "doi")?;
-                let mut item = self
-                    .vault
-                    .get_item(item_id)?
-                    .ok_or_else(|| anyhow!("item not found: {item_id}"))?;
-                let meta = fetch_by_doi(doi)?;
-                meta.apply_to(&mut item);
-                let saved = self.vault.upsert_item(item)?;
-                Ok(serde_json::to_value(saved)?)
-            }
-            "enrich_by_arxiv" => {
-                let item_id = req_str(&args, "itemId")?;
-                let arxiv_id = req_str(&args, "arxivId")?;
-                let mut item = self
-                    .vault
-                    .get_item(item_id)?
-                    .ok_or_else(|| anyhow!("item not found: {item_id}"))?;
-                let meta = fetch_by_arxiv(arxiv_id)?;
-                meta.apply_to(&mut item);
-                let saved = self.vault.upsert_item(item)?;
+                let saved = paste_importer::refresh_metadata(
+                    &self.vault,
+                    item_id,
+                    args.get("doi").and_then(Value::as_str),
+                    args.get("arxivId").and_then(Value::as_str),
+                    args.get("automatic").and_then(Value::as_bool).unwrap_or(false),
+                )?;
                 Ok(serde_json::to_value(saved)?)
             }
             "import_bibtex" => {
@@ -303,6 +310,19 @@ impl PasteEngine {
                 let action = serde_json::from_value(args["action"].clone())?;
                 Ok(serde_json::to_value(self.vault.edit_page(item_id, count, target, action)?)?)
             }
+            "insert_pdfs" => {
+                let item_id = req_str(&args, "itemId")?;
+                let count = serde_json::from_value(args["sourceCount"].clone())?;
+                let after = req_str(&args, "after")?;
+                let files = serde_json::from_value(args["files"].clone())?;
+                Ok(serde_json::to_value(self.vault.insert_pdfs(item_id, count, after, files)?)?)
+            }
+            "edit_pages" => {
+                let item_id = req_str(&args, "itemId")?;
+                let count = serde_json::from_value(args["sourceCount"].clone())?;
+                let batch = serde_json::from_value(args["batch"].clone())?;
+                Ok(serde_json::to_value(self.vault.edit_pages(item_id, count, batch)?)?)
+            }
             // Build off the Flutter thread. A private temporary file avoids
             // sending an entire PDF through the JSON bridge as base64.
             "start_pdf_export" => {
@@ -326,6 +346,7 @@ impl PasteEngine {
                         let typst = TypstEngine::new(Some(vault.root().to_owned()));
                         let bytes = typst.export_canvas_pdf(
                             &state, &layout, pdf_path.as_deref(),
+                            |sha| vault.blobs().pdf_path(sha),
                             |img| vault.blobs().image_path(&img.img_sha256, &img.ext),
                             &bibliography,
                         )?;
@@ -475,6 +496,7 @@ impl PasteEngine {
             }
 
             // ---- Multi-Device Cloud Sync (Google Drive / LocalDir) ----
+            "sync_is_running" => Ok(json!(self.sync.is_syncing())),
             "sync_get_status" => Ok(serde_json::to_value(self.sync.get_status()?)?),
             "sync_save_config" => {
                 let raw = args.get("config").cloned().unwrap_or(args);
@@ -751,6 +773,7 @@ Both discretizations unify previous score-based and denoising diffusion models u
                     x_pt: 530.0,
                     y_pt: 335.0,
                     width_pt: 430.0,
+                    min_height_pt: None,
                     target_rect: Some(paste_model::RectPt::new(115.0, 412.0, 270.0, 22.0)),
                     show_connector: true,
                 },
@@ -776,6 +799,7 @@ $ (partial p_t) / (partial t) = - nabla dot [ (f - g(t)^2 nabla log p_t) p_t ] -
                     x_pt: -165.0,
                     y_pt: 185.0,
                     width_pt: 152.0,
+                    min_height_pt: None,
                     target_rect: None,
                     show_connector: false,
                 },
@@ -1030,6 +1054,12 @@ pub unsafe extern "C" fn paste_bytes_free(ptr: *mut u8, len: usize) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn engine_supports_shared_calls_from_flutter_workers() {
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<PasteEngine>();
+    }
 
     #[test]
     fn ffi_engine_end_to_end_library_canvas_and_typst() {

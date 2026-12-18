@@ -1,5 +1,5 @@
 name: paste_app
-description: "A new Flutter project."
+description: "Paste is a local-first research library, PDF reader and handwriting canvas."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -36,7 +36,9 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   ffi: ^2.2.0
+  crypto: ^3.0.8
   pdfrx: ^3.7.0
+  pdfium_dart: ^0.4.4
   path: ^1.9.1
   path_provider: ^2.1.6
   file_picker: ^13.6.3
@@ -62,6 +64,9 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  assets:
+    - assets/dictionary/en-zh.bin
+    - assets/dictionary/LICENSE
 
   # To add assets to your application, add an assets section, like this:
   # assets:

@@ -27,6 +27,39 @@ void main() {
   late CanvasRepository repo;
   late CanvasViewModel vm;
 
+  test(
+    'Scrolling finds mixed-height pages and keeps gaps outside the paper',
+    () {
+      final layout = DocumentLayout.compute([
+        for (var i = 0; i < 1000; i++)
+          PdfPageMetrics(
+            pageIndex: i,
+            widthPt: 600,
+            heightPt: i.isEven ? 800 : 400,
+          ),
+      ], const SheetConfig());
+      final a = layout.pages[998].sheetWorldRect;
+      final b = layout.pages.last.sheetWorldRect;
+      expect(layout.pagesBetween(a.maxY, b.y).map((p) => p.pageIndex), [
+        998,
+        999,
+      ]);
+      expect(layout.pagesBetween(a.maxY + 1, b.y - 1), isEmpty);
+      expect(layout.pagesBetween(b.maxY + 1, b.maxY + 100), isEmpty);
+      expect(layout.worldToPageLocal(0, a.maxY)?.pageIndex, 998);
+      expect(layout.worldToPageLocal(0, a.maxY + 1), isNull);
+      expect(layout.worldToPageLocal(-1, b.center.dy), isNull);
+      expect(layout.worldToPageLocal(0, b.maxY + 1), isNull);
+      // Navigation in a gap uses the closer sheet center, even when the
+      // taller sheet's edge is closer. Ink still cannot start in the gap.
+      int? nearest(double y) =>
+          layout.worldToPageLocal(-1, y, nearest: true)?.pageIndex;
+      expect(nearest(-100), 0);
+      expect(nearest(a.maxY + 1), 999);
+      expect(nearest(b.maxY + 100), 999);
+    },
+  );
+
   Future<void> open({bool paper = false}) async {
     dir = Directory.systemTemp.createTempSync('paste_edges_');
     ffi = PasteFfiService.open(dir.path);

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod engine;
 pub mod gdrive;
+mod google_http;
 pub mod local_dir;
 pub mod oauth;
 pub mod transport;
@@ -73,6 +74,7 @@ mod tests {
                 x_pt: 540.0,
                 y_pt: 120.0,
                 width_pt: 320.0,
+                min_height_pt: None,
                 target_rect: None,
                 show_connector: false,
             },
@@ -196,6 +198,7 @@ mod tests {
                         x_pt: 540.0,
                         y_pt: 460.0,
                         width_pt: 320.0,
+                        min_height_pt: None,
                         target_rect: None,
                         show_connector: false,
                     },
@@ -290,7 +293,13 @@ mod tests {
         let (pdf_sha, _) = desktop.blobs().put_pdf(b"%PDF-1.4 compact test").unwrap();
         let mut item = Item::new(new_id(), "Compaction Paper".into());
         item.pdf_sha256 = Some(pdf_sha.clone());
+        item.page_count = 1;
+        item.starred = true;
         let item = desktop.upsert_item(item).unwrap();
+        let added_path = dir.path().join("supplement.pdf");
+        std::fs::write(&added_path, b"%PDF-1.4 separate supplement").unwrap();
+        let state = desktop.insert_pdfs(&item.id, 1, "source:0", vec![(added_path, 2)]).unwrap();
+        let added = &state.pdf_sources[0].sha256;
 
         // Trigger 4 incremental catalog syncs (> threshold 3 -> compaction!)
         let mut compacted_total = 0usize;
@@ -323,7 +332,17 @@ mod tests {
 
         // Opening the paper on phone fetches its PDF on demand
         let r_fetch = fetch_item_on_demand(&phone, &transport, &item.id, 3).unwrap();
-        assert_eq!(r_fetch.blobs_downloaded, 1);
+        assert_eq!(r_fetch.blobs_downloaded, 2);
         assert!(phone.blobs().has_pdf(&pdf_sha));
+        assert!(phone.blobs().has_pdf(added));
+        assert_eq!(phone.get_canvas(&item.id).unwrap().pages, state.pages);
+        let tablet = PasteVault::open(dir.path().join("tablet")).unwrap();
+        let tablet_cfg = SyncConfig {
+            blob_cache_policy: BlobCachePolicy::PinnedAndActive,
+            ..compact_cfg
+        };
+        run_sync_cycle(&tablet, &transport, &tablet_cfg).unwrap();
+        assert!(tablet.blobs().has_pdf(added));
+        assert_eq!(tablet.get_canvas(&item.id).unwrap().pages, state.pages);
     }
 }

@@ -485,6 +485,39 @@ impl PasteVault {
         Ok(state)
     }
 
+    pub fn insert_pdfs(
+        &self,
+        item_id: &str,
+        source_count: u32,
+        after: &str,
+        files: Vec<(PathBuf, u32)>,
+    ) -> Result<CanvasState> {
+        let files = files.into_iter().map(|(path, count)| {
+            let (sha, _) = self.blobs.put_pdf_file(path)?;
+            Ok((sha, count))
+        }).collect::<Result<Vec<_>>>()?;
+        let state = self.with_canvas(item_id, true, |c| {
+            c.insert_pdfs(source_count, after, files)?;
+            Ok(c.snapshot())
+        })?;
+        self.index.lock().reindex_canvas(&state)?;
+        Ok(state)
+    }
+
+    pub fn edit_pages(
+        &self,
+        item_id: &str,
+        source_count: u32,
+        batch: paste_model::PageBatch,
+    ) -> Result<CanvasState> {
+        let state = self.with_canvas(item_id, true, |c| {
+            c.edit_pages(source_count, batch)?;
+            Ok(c.snapshot())
+        })?;
+        self.index.lock().reindex_canvas(&state)?;
+        Ok(state)
+    }
+
     pub fn set_sheet_config(&self, item_id: &str, cfg: &SheetConfig) -> Result<()> {
         self.with_canvas(item_id, true, |c| c.set_sheet_config(cfg))
     }
@@ -912,6 +945,7 @@ mod tests {
                             x_pt: 550.0,
                             y_pt: 140.0,
                             width_pt: 360.0,
+                            min_height_pt: None,
                             target_rect: None,
                             show_connector: true,
                         },

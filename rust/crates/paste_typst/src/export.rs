@@ -4,6 +4,7 @@ use super::{RenderRequest, TypstEngine};
 use anyhow::{Context, Result, anyhow, ensure};
 use paste_model::{CanvasState, ImageBlock, PaperBackground, RectPt, Stroke, StrokeTool};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use typst::foundations::Bytes;
 use typst::layout::{Abs, Frame, FrameItem, Point, Size};
@@ -21,6 +22,18 @@ pub struct ExportLayout {
     pub title: String,
     pub infinite: bool,
     pub pages: Vec<ExportPage>,
+    pub selected_ids: Option<std::collections::HashSet<String>>,
+}
+
+impl ExportLayout {
+    fn selected_pages(&self) -> impl Iterator<Item = (usize, &ExportPage)> {
+        // Preserve document indices for looking up each sheet's annotations.
+        self.pages.iter().enumerate().filter(|(_, page)| {
+            self.selected_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&page.id))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -209,14 +222,23 @@ fn include(bounds: &mut Option<RectPt>, r: RectPt) {
 impl TypstEngine {
     // Import only retained source pages as PDF objects. The attachment path and
     // title never enter Typst source, and all pages share the same source bytes.
-    fn pdf_frames(&self, layout: &ExportLayout, path: &Path) -> Result<Vec<Frame>> {
+    fn pdf_frames(
+        &self,
+        layout: &ExportLayout,
+        path: &Path,
+        range: std::ops::Range<usize>,
+        out: &mut HashMap<usize, Frame>,
+    ) -> Result<()> {
         use std::fmt::Write;
         let mut source = String::from("#let original = read(\"source.pdf\", encoding: none)\n");
-        let mut count = 0;
-        for page in &layout.pages {
+        let mut positions = Vec::new();
+        for (position, page) in layout.selected_pages() {
             let Some(index) = page.pdf_index else {
                 continue;
             };
+            if !range.contains(&index) {
+                continue;
+            }
             let (w, h) = (page.pdf_width, page.pdf_height);
             writeln!(
                 source,
@@ -225,19 +247,24 @@ impl TypstEngine {
             writeln!(
                 source,
                 "#place(top + left, image(original, format: \"pdf\", page: {}, width: {w}pt, height: {h}pt, fit: \"stretch\"))",
-                index + 1
+                index - range.start + 1
             )?;
-            count += 1;
+            positions.push(position);
         }
-        if count == 0 {
-            return Ok(Vec::new());
+        if positions.is_empty() {
+            return Ok(());
         }
         let data = std::fs::read(path).context("无法读取原始 PDF，请检查附件是否已下载")?;
         let doc = self
             .compile_document(&source, Some(("source.pdf", Bytes::new(data))))
             .context("无法嵌入原文，请检查 PDF 是否损坏或受密码保护")?;
-        ensure!(doc.pages().len() == count, "原文与导出页数不匹配");
-        Ok(doc.pages().iter().map(|page| page.frame.clone()).collect())
+        ensure!(doc.pages().len() == positions.len(), "原文与导出页数不匹配");
+        out.extend(
+            positions
+                .into_iter()
+                .zip(doc.pages().iter().map(|page| page.frame.clone())),
+        );
+        Ok(())
     }
 
     pub fn export_canvas_pdf(
@@ -245,10 +272,17 @@ impl TypstEngine {
         state: &CanvasState,
         layout: &ExportLayout,
         pdf_path: Option<&Path>,
+        attached_path: impl Fn(&str) -> PathBuf,
         image_path: impl Fn(&ImageBlock) -> PathBuf,
         bibliography: &str,
     ) -> Result<Vec<u8>> {
         ensure!(!layout.pages.is_empty(), "画布尚未加载");
+        if let Some(ids) = &layout.selected_ids {
+            ensure!(
+                !ids.is_empty() && layout.selected_pages().count() == ids.len(),
+                "所选页面已改变，请刷新后重试"
+            );
+        }
         if !state.pages.is_empty() {
             ensure!(
                 state
@@ -259,22 +293,34 @@ impl TypstEngine {
                 "页面顺序已改变，请刷新后重试"
             );
         }
-        let mut originals = pdf_path
-            .map(|path| self.pdf_frames(layout, path))
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter();
+        let mut originals = HashMap::new();
+        if let Some(path) = pdf_path {
+            let end = state
+                .pdf_sources
+                .first()
+                .map_or(usize::MAX, |p| p.start as usize);
+            self.pdf_frames(layout, path, 0..end, &mut originals)?;
+        }
+        for src in &state.pdf_sources {
+            let start = src.start as usize;
+            self.pdf_frames(
+                layout,
+                &attached_path(&src.sha256),
+                start..start + src.count as usize,
+                &mut originals,
+            )?;
+        }
         let mut pages = Vec::with_capacity(layout.pages.len());
         let mut background: Option<Frame> = None;
-        for (i, sheet) in layout.pages.iter().enumerate() {
+        for (i, sheet) in layout.selected_pages() {
             let index = i as u32;
             let mut layer = Frame::soft(size(sheet.paper.w, sheet.paper.h));
             let mut content = None;
-            if pdf_path.is_some() && sheet.pdf_index.is_some() {
+            if sheet.pdf_index.is_some() && (pdf_path.is_some() || !state.pdf_sources.is_empty()) {
                 let r = RectPt::new(0.0, 0.0, sheet.pdf_width, sheet.pdf_height);
                 include(&mut content, r);
                 rect(&mut layer, r, Color::WHITE);
-                layer.push_frame(Point::zero(), originals.next().context("缺少原文页")?);
+                layer.push_frame(Point::zero(), originals.remove(&i).context("缺少原文页")?);
             }
             for hl in state.highlights.iter().filter(|hl| hl.page_index == index) {
                 for &r in &hl.rects {

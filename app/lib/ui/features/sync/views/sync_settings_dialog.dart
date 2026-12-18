@@ -189,7 +189,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
     final waiting = oauth?.isWaitingBrowser ?? false;
     final errorMsg = vm.uiError ??
         (oauth?.isFailed == true ? oauth?.error : null) ??
-        st?.lastError;
+        (vm.isSyncing ? null : st?.lastError);
 
     return AlertDialog(
       title: const Row(
@@ -466,7 +466,10 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
               ],
 
               // Last sync summary footer
-              if (st != null && st.lastReport != null) ...[
+              if (st != null &&
+                  st.lastReport != null &&
+                  !st.isSyncing &&
+                  errorMsg == null) ...[
                 const SizedBox(height: 12),
                 _buildLastReportBar(st),
               ],

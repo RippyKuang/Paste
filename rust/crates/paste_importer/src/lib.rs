@@ -1,4 +1,5 @@
 pub mod bibtex;
+pub mod browser;
 pub mod online;
 pub mod pdf_meta;
 pub mod zotero;
@@ -28,11 +29,11 @@ pub fn import_pdf_to_vault(
 ) -> Result<(Item, Vec<PageMetrics>)> {
     let path = pdf_path.as_ref();
     let bytes = std::fs::read(path)?;
-    let fallback_title = path
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Untitled Paper")
-        .replace(['_', '-'], " ");
+        .unwrap_or("Untitled Paper");
+    let fallback_title = online::arxiv_id(stem).unwrap_or_else(|| stem.replace(['_', '-'], " "));
 
     import_pdf_bytes_to_vault(vault, &bytes, &fallback_title, collection_ids, fetch_online)
 }
@@ -58,22 +59,20 @@ pub fn import_pdf_bytes_to_vault(
     item.page_count = inspected.pages.len() as u32;
     item.authors = inspected.authors.clone();
     item.doi = inspected.detected_doi.clone();
-    item.arxiv_id = inspected.detected_arxiv_id.clone();
+    item.arxiv_id = inspected
+        .detected_arxiv_id
+        .clone()
+        .or_else(|| online::arxiv_id(fallback_title));
+    item.year = inspected.year;
+    if let Some(id) = &item.arxiv_id {
+        item.venue = "arXiv".into();
+        item.item_type = paste_model::ItemType::Preprint;
+        item.url = Some(format!("https://arxiv.org/abs/{id}"));
+    }
     item.collection_ids = collection_ids;
 
-    if fetch_online {
-        let enriched = item
-            .doi
-            .as_deref()
-            .and_then(|doi| fetch_by_doi(doi).ok())
-            .or_else(|| {
-                item.arxiv_id
-                    .as_deref()
-                    .and_then(|aid| fetch_by_arxiv(aid).ok())
-            });
-        if let Some(meta) = enriched {
-            meta.apply_to(&mut item);
-        }
+    if fetch_online && let Ok(meta) = lookup(&item) {
+        meta.apply_to(&mut item);
     }
 
     if item.citekey.is_empty() {
@@ -90,6 +89,116 @@ pub fn import_pdf_bytes_to_vault(
     }
 
     Ok((saved, inspected.pages))
+}
+
+fn lookup(item: &Item) -> Result<EnrichedMetadata> {
+    if let Some(id) = item
+        .url
+        .as_deref()
+        .and_then(online::arxiv_id)
+        .or_else(|| item.arxiv_id.as_deref().and_then(online::arxiv_id))
+        .or_else(|| online::arxiv_id(&item.title))
+    {
+        return fetch_by_arxiv(&id);
+    }
+    let doi = item
+        .doi
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("未识别到 DOI 或 arXiv 编号"))?;
+    fetch_by_doi(doi)
+}
+
+// Download without holding the catalog lock. Recheck the latest fields before
+// committing, since edits, classification and deletion can occur meanwhile.
+pub fn refresh_metadata(
+    vault: &PasteVault,
+    item_id: &str,
+    doi: Option<&str>,
+    arxiv: Option<&str>,
+    automatic: bool,
+) -> Result<Item> {
+    let before = vault
+        .get_item(item_id)?
+        .ok_or_else(|| anyhow::anyhow!("条目已移除"))?;
+    anyhow::ensure!(
+        before.item_type != paste_model::ItemType::Note,
+        "独立笔记没有文献元数据"
+    );
+    let mut found = before.clone();
+    if !automatic
+        && doi.is_none()
+        && arxiv.is_none()
+        && let Some(hash) = &before.pdf_sha256
+        && let Ok(bytes) = std::fs::read(vault.blobs().pdf_path(hash))
+        && let Ok(pdf) = inspect_pdf_bytes(&bytes)
+    {
+        if let Some(title) = pdf.title {
+            found.title = title;
+        }
+        if !pdf.authors.is_empty() {
+            found.authors = pdf.authors;
+        }
+        found.year = found.year.or(pdf.year);
+        found.arxiv_id = found.arxiv_id.or(pdf.detected_arxiv_id);
+        found.doi = found.doi.or(pdf.detected_doi);
+    }
+    let meta = match (arxiv, doi) {
+        (Some(id), _) => fetch_by_arxiv(id),
+        (_, Some(id)) => fetch_by_doi(id),
+        _ => lookup(&found),
+    };
+    match meta {
+        Ok(data) => data.apply_to(&mut found),
+        Err(_) if found != before => {}
+        Err(e) => return Err(e),
+    }
+    vault.with_catalog_batch(|catalog| {
+        let mut item = catalog
+            .list_items()?
+            .into_iter()
+            .find(|i| i.id == item_id && !i.deleted)
+            .ok_or_else(|| anyhow::anyhow!("条目已移除"))?;
+        if item.pdf_sha256 != before.pdf_sha256
+            || item.arxiv_id != before.arxiv_id
+            || item.doi != before.doi
+        {
+            return Ok((item, false));
+        }
+        let original = item.clone();
+        let generated = item.citekey == item.generate_citekey() || item.citekey.is_empty();
+        if item.title == before.title {
+            item.title = found.title;
+        }
+        if item.authors == before.authors {
+            item.authors = found.authors;
+        }
+        if item.venue == before.venue {
+            item.venue = found.venue;
+        }
+        if item.year == before.year {
+            item.year = found.year;
+        }
+        if item.abstract_text == before.abstract_text {
+            item.abstract_text = found.abstract_text;
+        }
+        if item.item_type == before.item_type {
+            item.item_type = found.item_type;
+        }
+        if item.url == before.url && (!automatic || item.url.is_none()) {
+            item.url = found.url;
+        }
+        item.doi = found.doi;
+        item.arxiv_id = found.arxiv_id;
+        if generated {
+            item.citekey = item.generate_citekey();
+        }
+        let changed = item != original;
+        if changed {
+            catalog.upsert_item(&item)?;
+        }
+        Ok((item, changed))
+    })
 }
 
 /// Attach or replace a PDF file on an existing literature item (updating SHA-256, page count, and FTS5 index).
@@ -111,6 +220,17 @@ pub fn attach_pdf_to_item(
 
     item.pdf_sha256 = Some(sha256);
     item.page_count = inspected.pages.len() as u32;
+    if (item.title.trim().is_empty()
+        || item.title == "未命名文献"
+        || online::arxiv_id(&item.title).is_some())
+        && let Some(title) = inspected.title
+    {
+        item.title = title;
+    }
+    if item.authors.is_empty() {
+        item.authors = inspected.authors;
+    }
+    item.year = item.year.or(inspected.year);
     if item.doi.is_none() {
         item.doi = inspected.detected_doi.clone();
     }

@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow};
 use paste_model::{Author, Item, ItemType};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,14 +59,23 @@ impl EnrichedMetadata {
 }
 
 fn http_client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("PasteAcademicReader/0.1 (mailto:paste-reader@example.org)")
-        .build()?)
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .user_agent("PasteAcademicReader/0.2")
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// Fetch authoritative paper metadata from Crossref by DOI.
 pub fn fetch_by_doi(doi: &str) -> Result<EnrichedMetadata> {
+    if let Some(id) = arxiv_id(doi) {
+        return fetch_by_arxiv(&id);
+    }
     let cleaned = doi
         .trim()
         .trim_start_matches("https://doi.org/")
@@ -153,20 +163,75 @@ pub fn fetch_by_doi(doi: &str) -> Result<EnrichedMetadata> {
     })
 }
 
-/// Fetch paper metadata from arXiv Atom API by arXiv ID (e.g. `1706.03762` or `2006.11239v2`).
-pub fn fetch_by_arxiv(arxiv_id: &str) -> Result<EnrichedMetadata> {
-    let cleaned = arxiv_id
-        .trim()
-        .trim_start_matches("arXiv:")
-        .trim_start_matches("https://arxiv.org/abs/")
-        .trim_start_matches("https://arxiv.org/pdf/")
-        .trim_end_matches(".pdf");
-    let url = format!("https://export.arxiv.org/api/query?id_list={cleaned}");
-    let xml = http_client()?.get(&url).send()?.error_for_status()?.text()?;
+pub fn arxiv_id(raw: &str) -> Option<String> {
+    static ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:arxiv:\s*|(?:https?://)?(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/|(?:(?:https?://)?doi\.org/|doi:\s*)?10\.48550/arxiv\.)?(\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(v\d+)?(?:\.pdf)?(?:$|[?#])"
+    ).unwrap()
+    });
+    ID.captures(raw.trim())
+        .map(|c| format!("{}{}", &c[1], c.get(2).map_or("", |v| v.as_str())).to_ascii_lowercase())
+}
 
+pub fn fetch_by_arxiv(arxiv_id: &str) -> Result<EnrichedMetadata> {
+    let id = self::arxiv_id(arxiv_id).ok_or_else(|| anyhow!("无效的 arXiv 编号"))?;
+    let client = http_client()?;
+    let page = client
+        .get(format!("https://arxiv.org/abs/{id}"))
+        .send()
+        .and_then(|r| r.error_for_status()?.text());
+    if let Ok(html) = page
+        && let Some(meta) = parse_abstract_page(&id, &html)
+    {
+        return Ok(meta);
+    }
+    let xml = client
+        .get("https://export.arxiv.org/api/query")
+        .query(&[("id_list", &id)])
+        .send()?
+        .error_for_status()?
+        .text()?;
+    parse_atom(&id, &xml)
+}
+
+fn parse_abstract_page(id: &str, html: &str) -> Option<EnrichedMetadata> {
+    static META: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<meta\s+name="citation_([a-z_]+)"\s+content="([^"]*)""#).unwrap()
+    });
+    let mut meta = EnrichedMetadata {
+        url: Some(format!("https://arxiv.org/abs/{id}")),
+        arxiv_id: Some(id.to_owned()),
+        venue: Some("arXiv".into()),
+        item_type: Some(ItemType::Preprint),
+        ..EnrichedMetadata::default()
+    };
+    for pair in META.captures_iter(html) {
+        let v = collapse_ws(&html_unescape(&pair[2]));
+        if v.is_empty() {
+            continue;
+        }
+        match &pair[1] {
+            "title" => meta.title = Some(v),
+            "author" => {
+                let (family, given) = v.split_once(',').unwrap_or((&v, ""));
+                meta.authors.push(Author {
+                    family: family.trim().into(),
+                    given: given.trim().into(),
+                });
+            }
+            "date" => meta.year = v.get(..4).and_then(|y| y.parse().ok()),
+            "abstract" => meta.abstract_text = Some(v),
+            "doi" => meta.doi = Some(v),
+            _ => {}
+        }
+    }
+    (meta.title.is_some() && !meta.authors.is_empty()).then_some(meta)
+}
+
+fn parse_atom(cleaned: &str, xml: &str) -> Result<EnrichedMetadata> {
     let entry_re = Regex::new(r"(?s)<entry>(.*?)</entry>")?;
     let entry = entry_re
-        .captures(&xml)
+        .captures(xml)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
         .ok_or_else(|| anyhow!("no arXiv entry found for {cleaned}"))?;
@@ -234,4 +299,49 @@ fn html_unescape(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_bare_arxiv_numbers_versions_and_viewer_links() {
+        for input in [
+            "https://arxiv.org/pdf/2007.03465v1.pdf?download=1#page=3",
+            "arXiv:2007.03465v1",
+            "2007.03465v1.pdf",
+            "https://arxiv.org/abs/2007.03465v1",
+        ] {
+            assert_eq!(arxiv_id(input).as_deref(), Some("2007.03465v1"));
+        }
+        assert_eq!(
+            arxiv_id("https://doi.org/10.48550/arXiv.2007.03465").as_deref(),
+            Some("2007.03465")
+        );
+        assert!(arxiv_id("https://unrelated.example/pdf/2007.03465").is_none());
+        assert!(arxiv_id("2007.03465&foo=1").is_none());
+    }
+
+    #[test]
+    fn abstract_page_and_atom_extract_consistent_author_names() {
+        let html = r#"<meta name="citation_title" content="A &amp; B"/>
+            <meta name="citation_date" content="2020/07/06"/>
+            <meta name="citation_author" content="Zhou, Boyu"/>
+            <meta name="citation_author" content="Pan, Jie"/>
+            <meta name="citation_abstract" content="Paper abstract."/>"#;
+        let atom = r#"<feed><title>Query</title><entry>
+           <title>A &amp; B</title><published>2020-07-06T05:43:47Z</published>
+           <author><name>Boyu Zhou</name></author><author><name>Jie Pan</name></author>
+           <summary>Paper abstract.</summary></entry></feed>"#;
+        let id = "2007.03465";
+        let page = parse_abstract_page(id, html).unwrap();
+        let other = parse_atom(id, atom).unwrap();
+        assert_eq!(page.title.as_deref(), Some("A & B"));
+        assert_eq!(page.title, other.title);
+        assert_eq!(page.authors, other.authors);
+        assert_eq!(page.abstract_text, other.abstract_text);
+        assert_eq!(page.year, other.year);
+        assert!(parse_abstract_page(id, "not an arXiv page").is_none());
+    }
 }

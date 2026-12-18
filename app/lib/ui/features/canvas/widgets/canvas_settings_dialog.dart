@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../domain/models/canvas_models.dart';
+import '../../../../domain/models/translation.dart';
 import '../../../core/theme.dart';
 import '../view_models/canvas_view_model.dart';
 import 'ink_tool_panel.dart';
@@ -123,6 +126,40 @@ class _CanvasSettingsDialogState extends State<CanvasSettingsDialog> {
                   ),
                 ),
               const Divider(height: 28),
+              if (!vm.item.isStandaloneNote) ...[
+                _heading(Icons.translate_rounded, '划词翻译'),
+                _choices(
+                  selected: vm.translator.value,
+                  options: const {
+                    TranslationMode.automatic: '自动',
+                    TranslationMode.offline: '仅离线',
+                    TranslationMode.disabled: '关闭',
+                  },
+                  onSelect: (mode) {
+                    try {
+                      vm.translator.setMode(mode);
+                    } on FileSystemException {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('本次设置已生效，但无法保存到设备')),
+                      );
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  switch (vm.translator.value) {
+                    TranslationMode.automatic =>
+                      '优先查离线英汉词典。句子和未收录的词会发送给 Google 翻译，译为简体中文。',
+                    TranslationMode.offline => '仅在本机查英汉词典，不发送选中文字。',
+                    TranslationMode.disabled => '选中文字时只显示批注工具栏。',
+                  },
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: PasteColors.inkMuted,
+                  ),
+                ),
+                const Divider(height: 28),
+              ],
               _heading(Icons.grid_on_outlined, '背景底纹'),
               _choices(
                 selected: sheet.bgPattern,

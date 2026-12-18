@@ -19,6 +19,7 @@ class PasteColors {
   static const inkMuted = Color(0xFF64748B);
   static const accent = Color(0xFF2563EB);
   static const accentSoft = Color(0xFFDBEAFE);
+  static const readerAccent = Color(0xFF7550E6);
   static const folderBlue = Color(0xFF3B82F6);
   static const searchFocus = Color(0xFFEA580C);
   static const warmAmber = Color(0xFFD97706);
@@ -110,13 +111,15 @@ class PasteTheme {
     ReadingStatus.reading => PasteColors.accent,
     ReadingStatus.read => PasteColors.emerald,
     ReadingStatus.reproducing => PasteColors.warmAmber,
+    ReadingStatus.reproduced => const Color(0xFF795CB4),
   };
 
   static IconData statusIcon(ReadingStatus status) => switch (status) {
-    ReadingStatus.unread => Icons.circle_outlined,
+    ReadingStatus.unread => Icons.description_outlined,
     ReadingStatus.reading => Icons.menu_book_rounded,
-    ReadingStatus.read => Icons.check_circle_outline_rounded,
+    ReadingStatus.read => Icons.task_rounded,
     ReadingStatus.reproducing => Icons.science_outlined,
+    ReadingStatus.reproduced => Icons.done_all_rounded,
   };
 
   static IconData itemTypeIcon(ItemType type) => switch (type) {

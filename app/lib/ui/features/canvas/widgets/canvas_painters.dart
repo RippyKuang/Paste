@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
@@ -14,10 +15,11 @@ import '../view_models/canvas_view_model.dart';
 /// 3. PDF text highlights & live selection
 /// 4. Spatial anchor Bezier callout connectors
 /// 5. Visual Image blocks (`ui.Image` + selection / resize / delete handles)
-/// 6. Typst & Markdown note blocks (`ui.Image` + header + width resize handle)
+/// 6. Typst & Markdown note blocks (`ui.Image` when not editing)
 /// 7. Committed pressure-sensitive vector ink strokes (on top of everything!)
 class SpatialPaperAndInkPainter extends CustomPainter {
-  SpatialPaperAndInkPainter({required this.vm});
+  SpatialPaperAndInkPainter({required this.vm})
+    : super(repaint: vm.viewportRepaint);
 
   final CanvasViewModel vm;
 
@@ -70,7 +72,10 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     }
 
     // 1 & 2. Canvas sheets & PDF pages
-    for (final page in vm.layout.pages) {
+    for (final page in vm.layout.pagesBetween(
+      viewWorld.top,
+      viewWorld.bottom,
+    )) {
       final sheetRect = page.sheetWorldRect.toUiRect();
       final pdfRect = page.pdfWorldRect.toUiRect();
 
@@ -90,6 +95,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
             visibleSheet,
             vm.canvas.sheetConfig.bgPattern,
             vm.zoom,
+            paper: page.hasPdf ? pdfRect : null,
           );
         }
         canvas.drawRect(sheetRect, sheetBorderPaint);
@@ -197,7 +203,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     }
 
     for (final hl in vm.canvas.highlights) {
-      if (hl.pageIndex < 0 || hl.pageIndex >= vm.layout.pages.length) continue;
+      if (!vm.layout.displays(hl.pageIndex)) continue;
       clipToPage(hl.pageIndex);
       canvas.drawPath(
         textPath(hl.pageIndex, hl.rects),
@@ -205,6 +211,33 @@ class SpatialPaperAndInkPainter extends CustomPainter {
           ..color = Color(hl.colorArgb).withValues(alpha: .4)
           ..blendMode = BlendMode.multiply,
       );
+    }
+
+    final search = vm.search;
+    if (search != null) {
+      final tint = Paint()..blendMode = BlendMode.multiply;
+      for (final index in search.matchingPages) {
+        final page = vm.layout.pages[index];
+        if (!page.pdfWorldRect.toUiRect().overlaps(viewWorld)) continue;
+        clipToPage(index);
+        for (final hit in search.onPage(index)) {
+          final active = hit == search.current;
+          final path = textPath(index, hit.lines);
+          tint.color = active
+              ? const Color(0xFFFFB056)
+              : const Color(0xA6FFEB62);
+          canvas.drawPath(path, tint);
+          if (active) {
+            canvas.drawPath(
+              path,
+              Paint()
+                ..color = PasteColors.searchFocus
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.3 * invZoom,
+            );
+          }
+        }
+      }
     }
 
     if (vm.selectedHighlight case final hl?) {
@@ -250,10 +283,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     for (final note in vm.canvas.notes) {
       final target = note.anchor.targetRect;
       if (!note.anchor.showConnector || target == null) continue;
-      if (note.anchor.pageIndex < 0 ||
-          note.anchor.pageIndex >= vm.layout.pages.length) {
-        continue;
-      }
+      if (!vm.layout.displays(note.pageIndex)) continue;
       clipToPage(note.anchor.pageIndex);
       final origin = vm.layout.pages[note.anchor.pageIndex].pdfWorldRect;
 
@@ -367,23 +397,24 @@ class SpatialPaperAndInkPainter extends CustomPainter {
 
     // 6. Spatial Typst & Markdown Note Blocks (Transparent Background directly on paper!)
     for (final note in vm.canvas.notes) {
+      // The live TextField replaces this bitmap in the very same rectangle.
+      if (vm.editingNoteId == note.id) continue;
       final r = vm.noteWorldRect(note);
       if (r == null) continue;
       final uiRect = r.toUiRect();
       if (!uiRect.overlaps(viewWorld)) continue;
 
       clipToPage(note.anchor.pageIndex);
-      final isSelected =
-          vm.selectedNoteId == note.id || vm.editingNoteId == note.id;
+      final isSelected = vm.selectedNoteId == note.id;
       final isHovered =
           !isSelected &&
           vm.tool == CanvasTool.panSelect &&
           vm.hoveredNoteId == note.id;
-      final radius = Radius.circular(4.0 * invZoom.clamp(0.5, 1.5));
+      final radius = Radius.circular(15 * invZoom);
 
       // Rendered offline Typst / Markdown-MiTeX GPU image (transparent background)
       final bmp = vm.displayImageForNote(note.id);
-      if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+      if (bmp != null && bmp.width > 1 && bmp.height > 0) {
         final aspect = bmp.width / bmp.height;
         final drawH = math.min(uiRect.height, uiRect.width / aspect);
         final drawRect = Rect.fromLTWH(
@@ -413,6 +444,18 @@ class SpatialPaperAndInkPainter extends CustomPainter {
           ellipsis: '…',
         )..layout(maxWidth: math.max(10.0, uiRect.width - 12));
         fallbackTp.paint(canvas, Offset(uiRect.left + 6, uiRect.top + 6));
+        fallbackTp.dispose();
+      }
+
+      if (search != null && search.containsNote(note.id)) {
+        final active = search.current?.noteId == note.id;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(uiRect.inflate(2 * invZoom), radius),
+          Paint()
+            ..color = active ? PasteColors.searchFocus : PasteColors.warmAmber
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = (active ? 2.5 : 1.3) * invZoom,
+        );
       }
 
       // Subtle hover hint frame (only in panSelect mode while hovered)
@@ -420,61 +463,16 @@ class SpatialPaperAndInkPainter extends CustomPainter {
         canvas.drawRRect(
           RRect.fromRectAndRadius(uiRect, radius),
           Paint()
-            ..color = PasteColors.accent.withValues(alpha: 0.35)
+            ..color = const Color(0x70725dad)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1.0 * invZoom,
         );
-      }
-
-      // Selection frame & corner affordances (still transparent inside!)
-      if (isSelected) {
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(uiRect, radius),
-          Paint()
-            ..color = PasteColors.accent.withValues(alpha: 0.85)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.5 * invZoom,
-        );
-
-        if (vm.tool == CanvasTool.panSelect) {
-          final editOffset = (22.0 * invZoom).clamp(12.0, 42.0);
-          _drawMiniActionPill(
-            canvas,
-            Offset(uiRect.right, uiRect.top),
-            '×',
-            PasteColors.crimson,
-            invZoom,
-          );
-          _drawMiniActionPill(
-            canvas,
-            Offset(uiRect.right - editOffset, uiRect.top),
-            '✎',
-            PasteColors.accent,
-            invZoom,
-          );
-          // Right-edge width resize bar
-          final pillW = 4.0 * invZoom;
-          final pillH = math.min(uiRect.height * 0.45, 30.0 * invZoom);
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-              Rect.fromCenter(
-                center: Offset(uiRect.right, uiRect.center.dy),
-                width: pillW,
-                height: pillH,
-              ),
-              Radius.circular(2.0 * invZoom),
-            ),
-            Paint()..color = PasteColors.accent,
-          );
-        }
       }
     }
 
     // 7. Committed Vector Ink Strokes (can annotate freely over PDF, margins, images & notes!)
     for (final stroke in vm.canvas.strokes) {
-      if (stroke.pageIndex < 0 || stroke.pageIndex >= vm.layout.pages.length) {
-        continue;
-      }
+      if (!vm.layout.displays(stroke.pageIndex)) continue;
       final origin = vm.layout.pages[stroke.pageIndex].pdfWorldRect;
       final worldBbox = Rect.fromLTWH(
         origin.x + stroke.bbox.x,
@@ -621,33 +619,6 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     );
   }
 
-  void _drawMiniActionPill(
-    Canvas canvas,
-    Offset center,
-    String glyph,
-    Color bg,
-    double invZoom,
-  ) {
-    final rad = (7.5 * invZoom).clamp(5.0, 12.0);
-    canvas.drawCircle(center, rad, Paint()..color = bg.withValues(alpha: 0.9));
-    final tp = TextPainter(
-      text: TextSpan(
-        text: glyph,
-        style: TextStyle(
-          fontSize: (10.0 * invZoom).clamp(6.5, 16.0),
-          color: Colors.white,
-          fontWeight: FontWeight.w700,
-          height: 1.0,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    tp.paint(
-      canvas,
-      Offset(center.dx - tp.width * 0.5, center.dy - tp.height * 0.5),
-    );
-  }
-
   /// Viewport-clipped adaptive paper pattern (O(visible screen area), never stalls
   /// even on huge 10000×10000 custom canvases or infinite canvas mode!).
   void _drawPaperPattern(
@@ -655,8 +626,9 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     Rect anchorRect,
     Rect visibleRect,
     PaperBackground pattern,
-    double zoom,
-  ) {
+    double zoom, {
+    Rect? paper,
+  }) {
     if (pattern == PaperBackground.plain) return;
     var step = 20.0;
     while (step * zoom < 10.0) {
@@ -677,16 +649,35 @@ class SpatialPaperAndInkPainter extends CustomPainter {
         ..color = const Color(0xFFCBCFD6)
         ..strokeWidth = (1.4 / zoom).clamp(0.7, 2.4)
         ..strokeCap = StrokeCap.round;
-      final pts = <Offset>[];
-      for (var y = startY; y <= endY; y += step) {
-        for (var x = startX; x <= endX; x += step) {
-          pts.add(Offset(x, y));
-          if (pts.length > 12000) break;
-        }
-        if (pts.length > 12000) break;
+      // Pack the points directly, without allocating an Offset per dot on
+      // every scroll frame. The opaque PDF covers the middle of each row.
+      final columns = ((endX - startX) / step).floor() + 1;
+      final rows = ((endY - startY) / step).floor() + 1;
+      if (columns <= 0 || rows <= 0) return;
+      final hidden = paper?.deflate(dotPaint.strokeWidth);
+      if (hidden != null &&
+          hidden.contains(visibleRect.topLeft) &&
+          hidden.contains(visibleRect.bottomRight)) {
+        return;
       }
-      if (pts.isNotEmpty) {
-        canvas.drawPoints(ui.PointMode.points, pts, dotPaint);
+      final points = Float32List(math.min(columns * rows, 12000) * 2);
+      var count = 0;
+      for (var row = 0; row < rows && count < points.length; row++) {
+        final y = startY + row * step;
+        final covered = hidden != null && y >= hidden.top && y < hidden.bottom;
+        for (var col = 0; col < columns && count < points.length; col++) {
+          final x = startX + col * step;
+          if (covered && x >= hidden.left && x < hidden.right) continue;
+          points[count++] = x;
+          points[count++] = y;
+        }
+      }
+      if (count > 0) {
+        canvas.drawRawPoints(
+          ui.PointMode.points,
+          Float32List.sublistView(points, 0, count),
+          dotPaint,
+        );
       }
     } else if (pattern == PaperBackground.engineeringGrid) {
       final gridPaint = Paint()
@@ -733,7 +724,8 @@ extension on Color {
 /// 2. Live freehand lasso polygon loop
 /// 3. Live eraser radius circle indicator
 class ActiveInkOverlayPainter extends CustomPainter {
-  ActiveInkOverlayPainter({required this.vm}) : super(repaint: vm.inkRepaint);
+  ActiveInkOverlayPainter({required this.vm})
+    : super(repaint: Listenable.merge([vm.inkRepaint, vm.viewportRepaint]));
 
   final CanvasViewModel vm;
 
@@ -742,9 +734,7 @@ class ActiveInkOverlayPainter extends CustomPainter {
     final pageIdx = vm.activeStrokePage;
     final segments = vm.activeInkSegments;
     final hasStroke =
-        pageIdx != null &&
-        segments.isNotEmpty &&
-        pageIdx < vm.layout.pages.length;
+        pageIdx != null && segments.isNotEmpty && vm.layout.displays(pageIdx);
     final lassoPts = vm.activeLassoWorld;
     final hasLasso = lassoPts.length >= 2;
     final eraserPos = vm.eraserCursorWorld;

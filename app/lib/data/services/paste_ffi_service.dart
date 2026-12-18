@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -81,7 +82,7 @@ class PasteFfiService {
     : _close = lib.lookupFunction<_CloseNative, _CloseDart>(
         'paste_engine_close',
       ),
-      _invoke = lib.lookupFunction<_InvokeNative, _InvokeDart>(
+      _invokePtr = lib.lookup<NativeFunction<_InvokeNative>>(
         'paste_engine_invoke',
       ),
       _renderTypst = lib.lookupFunction<_RenderTypstNative, _RenderTypstDart>(
@@ -90,21 +91,24 @@ class PasteFfiService {
       _putImage = lib.lookupFunction<_PutImageNative, _PutImageDart>(
         'paste_engine_put_image_bytes',
       ),
-      _freeStr = lib.lookupFunction<_FreeStrNative, _FreeStrDart>(
+      _freeStrPtr = lib.lookup<NativeFunction<_FreeStrNative>>(
         'paste_string_free',
       ),
       _freeBytes = lib.lookupFunction<_FreeBytesNative, _FreeBytesDart>(
         'paste_bytes_free',
       );
 
-  Pointer<Void> _handle;
+  final Pointer<Void> _handle;
   bool _disposed = false;
+  int _workers = 0;
 
   final _CloseDart _close;
-  final _InvokeDart _invoke;
+  final Pointer<NativeFunction<_InvokeNative>> _invokePtr;
+  final Pointer<NativeFunction<_FreeStrNative>> _freeStrPtr;
+  late final _InvokeDart _invoke = _invokePtr.asFunction();
+  late final _FreeStrDart _freeStr = _freeStrPtr.asFunction();
   final _RenderTypstDart _renderTypst;
   final _PutImageDart _putImage;
-  final _FreeStrDart _freeStr;
   final _FreeBytesDart _freeBytes;
 
   static PasteFfiService open(String vaultPath, {String? libraryPath}) {
@@ -167,11 +171,52 @@ class PasteFfiService {
 
   dynamic invoke(String method, [Map<String, dynamic>? args]) {
     if (_disposed) throw PasteFfiException('Engine already disposed');
+    return _call(_handle, _invoke, _freeStr, method, args);
+  }
+
+  /// Use the same thread-safe Rust engine for blocking network calls. Keep
+  /// the handle alive through the worker's final native call, even on close.
+  Future<dynamic> invokeInBackground(
+    String method,
+    Map<String, dynamic> args,
+  ) async {
+    if (_disposed) throw PasteFfiException('Engine already disposed');
+    final handle = _handle.address;
+    final invoke = _invokePtr.address;
+    final free = _freeStrPtr.address;
+    _workers++;
+    try {
+      return await Isolate.run(
+        () => _call(
+          Pointer<Void>.fromAddress(handle),
+          Pointer<NativeFunction<_InvokeNative>>.fromAddress(invoke)
+              .asFunction(),
+          Pointer<NativeFunction<_FreeStrNative>>.fromAddress(free)
+              .asFunction(),
+          method,
+          args,
+        ),
+        debugName: method,
+      );
+    } finally {
+      _workers--;
+      if (_disposed && _workers == 0) _close(_handle);
+    }
+  }
+
+  static dynamic _call(
+    Pointer<Void> handle,
+    _InvokeDart invoke,
+    _FreeStrDart free,
+    String method,
+    Map<String, dynamic>? args,
+  ) {
     final methodPtr = method.toNativeUtf8();
-    final argsPtr = jsonEncode(args ?? const <String, dynamic>{}).toNativeUtf8();
+    final argsPtr = jsonEncode(args ?? const <String, dynamic>{})
+        .toNativeUtf8();
     Pointer<Utf8> respPtr = nullptr;
     try {
-      respPtr = _invoke(_handle, methodPtr, argsPtr);
+      respPtr = invoke(handle, methodPtr, argsPtr);
       if (respPtr == nullptr) {
         throw PasteFfiException('Null FFI response for $method');
       }
@@ -187,7 +232,7 @@ class PasteFfiService {
       calloc.free(methodPtr);
       calloc.free(argsPtr);
       if (respPtr != nullptr) {
-        _freeStr(respPtr);
+        free(respPtr);
       }
     }
   }
@@ -310,7 +355,6 @@ class PasteFfiService {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _close(_handle);
-    _handle = nullptr;
+    if (_workers == 0) _close(_handle);
   }
 }

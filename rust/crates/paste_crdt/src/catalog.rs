@@ -179,11 +179,37 @@ impl CatalogCrdt {
     pub fn delete_collection(&self, col_id: &str) -> Result<()> {
         let tree = self.doc.get_tree("collections");
         if let Some(tid) = self.find_tree_id_by_col_id(col_id) {
+            // Zotero import identifies folders by parent and normalized name.
+            // Keep that identity after removing the tree node, including on peers.
+            let meta = tree.get_meta(tid)?;
+            let name = map_get_str(&meta, "name").unwrap_or_default();
+            let parent = match tree.parent(tid) {
+                Some(TreeParentId::Node(pid)) => map_get_str(&tree.get_meta(pid)?, "id"),
+                _ => None,
+            };
             tree.delete(tid)
                 .map_err(|e| anyhow!("failed to delete collection: {e}"))?;
+            self.doc
+                .get_map("removed_zotero_collections")
+                .insert(&Self::collection_import_key(parent.as_deref(), &name), true)?;
             self.doc.commit();
         }
         Ok(())
+    }
+
+    fn collection_import_key(parent_id: Option<&str>, name: &str) -> String {
+        format!(
+            "{}:{}",
+            parent_id.unwrap_or_default(),
+            name.trim().to_lowercase()
+        )
+    }
+
+    pub fn removed_zotero_collection(&self, parent_id: Option<&str>, name: &str) -> bool {
+        self.doc
+            .get_map("removed_zotero_collections")
+            .get(&Self::collection_import_key(parent_id, name))
+            .is_some()
     }
 
     pub fn list_collections(&self) -> Vec<Collection> {
@@ -269,12 +295,17 @@ impl CatalogCrdt {
         entry.insert("updatedAt", now_ms())?;
         entry.insert("deleted", item.deleted)?;
 
-        // Sync logical memberships if explicitly provided
+        // Seed new relationships only. Metadata saves may carry stale IDs.
+        // Only set_item_collection / set_item_tag can re-enable a removed link.
         for col_id in &item.collection_ids {
-            self.set_item_collection_uncommitted(&item.id, col_id, true)?;
+            if self.collection_membership(&item.id, col_id).is_none() {
+                self.set_item_collection_uncommitted(&item.id, col_id, true)?;
+            }
         }
         for tag_id in &item.tag_ids {
-            self.set_item_tag_uncommitted(&item.id, tag_id, true)?;
+            if self.tag_membership(&item.id, tag_id).is_none() {
+                self.set_item_tag_uncommitted(&item.id, tag_id, true)?;
+            }
         }
 
         self.doc.commit();
@@ -341,6 +372,12 @@ impl CatalogCrdt {
 
     // ---- Many-to-Many Collection Memberships ("一文多归属") ----
 
+    /// None means unseen. Some(false) is an explicit removal, preserved in the CRDT.
+    pub fn collection_membership(&self, item_id: &str, collection_id: &str) -> Option<bool> {
+        let map = self.doc.get_map("collection_items");
+        map_get_bool(&map, &format!("{collection_id}:{item_id}"))
+    }
+
     fn set_item_collection_uncommitted(
         &self,
         item_id: &str,
@@ -393,9 +430,29 @@ impl CatalogCrdt {
 
     pub fn delete_tag(&self, tag_id: &str) -> Result<()> {
         let tags = self.doc.get_map("tags");
+        if let Some(LoroValue::Map(tag)) = tags.get(tag_id).map(|v| v.get_deep_value()) {
+            if let Some(name) = val_str(tag.get("name")) {
+                // Zotero tags are matched by name and would get a new ID on every import.
+                self.doc
+                    .get_map("removed_zotero_tags")
+                    .insert(&name.trim().to_lowercase(), true)?;
+            }
+        }
         tags.delete(tag_id)?;
         self.doc.commit();
         Ok(())
+    }
+
+    pub fn removed_zotero_tag(&self, name: &str) -> bool {
+        self.doc
+            .get_map("removed_zotero_tags")
+            .get(&name.trim().to_lowercase())
+            .is_some()
+    }
+
+    pub fn tag_membership(&self, item_id: &str, tag_id: &str) -> Option<bool> {
+        let map = self.doc.get_map("item_tags");
+        map_get_bool(&map, &format!("{item_id}:{tag_id}"))
     }
 
     fn set_item_tag_uncommitted(&self, item_id: &str, tag_id: &str, attached: bool) -> Result<()> {
@@ -610,6 +667,12 @@ impl CatalogCrdt {
     }
 }
 
+fn map_get_bool(map: &LoroMap, key: &str) -> Option<bool> {
+    map.get(key)
+        .and_then(|v| v.into_value().ok())
+        .and_then(|v| val_bool(Some(&v)))
+}
+
 pub(crate) fn map_get_str(map: &LoroMap, key: &str) -> Option<String> {
     map.get(key)
         .and_then(|v| v.into_value().ok())
@@ -712,7 +775,7 @@ mod tests {
             .unwrap();
         phone.set_item_collection("p1", "c_ml", true).unwrap();
         phone.set_item_starred("p1", true).unwrap();
-        // 3. Tablet sets reading status to Reproducing and attaches tag
+        // 3. Tablet sets reading status, attaches a tag and recolors the same folder.
         tablet
             .upsert_tag(&Tag {
                 id: "t_math".into(),
@@ -723,6 +786,9 @@ mod tests {
         tablet.set_item_tag("p1", "t_math", true).unwrap();
         tablet
             .set_item_reading_status("p1", ReadingStatus::Reproducing)
+            .unwrap();
+        tablet
+            .rename_collection("c_diff", "Diffusion Models", None, Some("#047857"))
             .unwrap();
 
         // Append-only delta exchange (no file overwrites!)
@@ -742,6 +808,7 @@ mod tests {
             let c_diff = cols.iter().find(|c| c.id == "c_diff").unwrap();
             assert_eq!(c_diff.parent_id.as_deref(), Some("c_sys"));
             assert_eq!(c_diff.name, "Diffusion & Flow Matching");
+            assert_eq!(c_diff.color, "#047857");
 
             let items = dev.list_items().unwrap();
             let p1 = items.iter().find(|i| i.id == "p1").unwrap();

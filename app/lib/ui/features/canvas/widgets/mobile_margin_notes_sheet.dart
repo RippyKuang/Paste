@@ -75,27 +75,34 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                       padding: const EdgeInsets.fromLTRB(16, 2, 12, 10),
                       child: Row(
                         children: [
-                          Text(
-                            _showAllPages
-                                ? '全文留白批注 (${notes.length + images.length})'
-                                : '第 ${widget.currentPageIndex + 1} 页批注 (${notes.length + images.length})',
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: PasteColors.ink,
+                          Expanded(
+                            child: Text(
+                              _showAllPages
+                                  ? '全部批注 (${notes.length + images.length})'
+                                  : '第 ${widget.currentPageIndex + 1} 页批注 (${notes.length + images.length})',
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: PasteColors.ink,
+                              ),
                             ),
                           ),
-                          const Spacer(),
                           SegmentedButton<bool>(
                             showSelectedIcon: false,
                             segments: const [
                               ButtonSegment(
                                 value: false,
-                                label: Text('本页', style: TextStyle(fontSize: 12)),
+                                label: Text(
+                                  '本页',
+                                  style: TextStyle(fontSize: 12),
+                                ),
                               ),
                               ButtonSegment(
                                 value: true,
-                                label: Text('全文', style: TextStyle(fontSize: 12)),
+                                label: Text(
+                                  '全文',
+                                  style: TextStyle(fontSize: 12),
+                                ),
                               ),
                             ],
                             selected: {_showAllPages},
@@ -119,7 +126,10 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                                 Navigator.of(context).pop();
                                 widget.onAddNote();
                               },
-                              icon: const Icon(Icons.edit_note_rounded, size: 18),
+                              icon: const Icon(
+                                Icons.edit_note_rounded,
+                                size: 18,
+                              ),
                               label: const Text('写公式/笔记'),
                             ),
                           ),
@@ -145,7 +155,10 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                                   Navigator.of(context).pop();
                                   widget.onAddImage();
                                 },
-                                icon: const Icon(Icons.image_outlined, size: 18),
+                                icon: const Icon(
+                                  Icons.image_outlined,
+                                  size: 18,
+                                ),
                                 label: const Text('插入图片'),
                               ),
                             ),
@@ -161,8 +174,8 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                                 padding: const EdgeInsets.all(24),
                                 child: Text(
                                   _showAllPages
-                                      ? '该论文还没有留白笔记或贴图'
-                                      : '第 ${widget.currentPageIndex + 1} 页暂无留白批注，点击上方按钮可随时添加',
+                                      ? '还没有笔记或贴图'
+                                      : '第 ${widget.currentPageIndex + 1} 页暂无批注，点击上方按钮可随时添加',
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
                                     fontSize: 13.5,
@@ -173,7 +186,12 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                             )
                           : ListView(
                               controller: scrollCtrl,
-                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                              padding: const EdgeInsets.fromLTRB(
+                                16,
+                                12,
+                                16,
+                                20,
+                              ),
                               children: [
                                 for (final note in notes)
                                   _buildNoteCard(context, note),
@@ -236,6 +254,9 @@ class _MobileMarginNotesSheetState extends State<MobileMarginNotesSheet> {
                 TextButton.icon(
                   onPressed: () {
                     Navigator.of(context).pop();
+                    if (!widget.vm.layout.displays(note.pageIndex)) {
+                      widget.vm.focusOnNote(note, widget.viewportSize);
+                    }
                     widget.vm.selectNote(note.id, openEditor: true);
                   },
                   icon: const Icon(Icons.edit_outlined, size: 15),

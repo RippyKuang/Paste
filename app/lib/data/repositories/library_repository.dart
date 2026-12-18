@@ -6,6 +6,11 @@ class LibraryRepository {
 
   final PasteFfiService _ffi;
 
+  void recordRead(String id) => _ffi.invoke('record_read', {'id': id});
+
+  List<String> recentItemIds() =>
+      (_ffi.invoke('recent_item_ids') as List<dynamic>).cast<String>();
+
   Future<List<CollectionTreeNode>> getCollectionTree() async {
     final raw = _ffi.invoke('get_collection_tree') as List<dynamic>;
     return raw
@@ -90,9 +95,10 @@ class LibraryRepository {
   }
 
   Future<LiteratureItem> attachPdf(String itemId, String path) async {
-    final raw =
-        _ffi.invoke('attach_pdf', {'itemId': itemId, 'path': path})
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('attach_pdf', {
+      'itemId': itemId,
+      'path': path,
+    }) as Map<String, dynamic>;
     return LiteratureItem.fromJson(raw);
   }
 
@@ -100,12 +106,10 @@ class LibraryRepository {
     String identifier, {
     List<String> collectionIds = const [],
   }) async {
-    final raw =
-        _ffi.invoke('create_by_identifier', {
-              'identifier': identifier,
-              'collectionIds': collectionIds,
-            })
-            as List<dynamic>;
+    final raw = await _ffi.invokeInBackground('create_by_identifier', {
+      'identifier': identifier,
+      'collectionIds': collectionIds,
+    }) as List<dynamic>;
     return raw
         .map((e) => LiteratureItem.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -187,6 +191,13 @@ class LibraryRepository {
         .toList();
   }
 
+  Future<CitationBatch> libraryCitations({Map<String, String>? texts}) async {
+    final raw = await _ffi.invokeInBackground('library_citations', {
+      'texts': ?texts,
+    });
+    return CitationBatch.fromJson(raw as Map<String, dynamic>);
+  }
+
   Future<ItemLinks> getItemLinks(String itemId) async {
     final raw =
         _ffi.invoke('get_item_links', {'itemId': itemId})
@@ -208,27 +219,48 @@ class LibraryRepository {
     List<String> collectionIds = const [],
     bool fetchOnline = true,
   }) async {
-    final raw =
-        _ffi.invoke('import_pdf', {
-              'path': path,
-              'collectionIds': collectionIds,
-              'fetchOnline': fetchOnline,
-            })
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('import_pdf', {
+      'path': path,
+      'collectionIds': collectionIds,
+      'fetchOnline': fetchOnline,
+    }) as Map<String, dynamic>;
     return LiteratureItem.fromJson(raw['item'] as Map<String, dynamic>);
   }
 
+  Future<Map<String, dynamic>> saveBrowserCapture(
+    Map<String, dynamic> article, {
+    String? pdfPath,
+  }) async {
+    return await _ffi.invokeInBackground('save_browser_capture', {
+      'article': article,
+      'pdfPath': ?pdfPath,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<LiteratureItem> retrieveMetadata(
+    String itemId, {
+    bool automatic = false,
+  }) async {
+    final raw = await _ffi.invokeInBackground('retrieve_metadata', {
+      'itemId': itemId,
+      'automatic': automatic,
+    }) as Map<String, dynamic>;
+    return LiteratureItem.fromJson(raw);
+  }
+
   Future<LiteratureItem> enrichByDoi(String itemId, String doi) async {
-    final raw =
-        _ffi.invoke('enrich_by_doi', {'itemId': itemId, 'doi': doi})
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('enrich_by_doi', {
+      'itemId': itemId,
+      'doi': doi,
+    }) as Map<String, dynamic>;
     return LiteratureItem.fromJson(raw);
   }
 
   Future<LiteratureItem> enrichByArxiv(String itemId, String arxivId) async {
-    final raw =
-        _ffi.invoke('enrich_by_arxiv', {'itemId': itemId, 'arxivId': arxivId})
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('enrich_by_arxiv', {
+      'itemId': itemId,
+      'arxivId': arxivId,
+    }) as Map<String, dynamic>;
     return LiteratureItem.fromJson(raw);
   }
 

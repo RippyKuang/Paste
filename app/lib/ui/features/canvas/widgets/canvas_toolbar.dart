@@ -11,11 +11,14 @@ import 'ink_tool_panel.dart';
 /// A fixed row above the canvas. The tool and color menus share the same
 /// controls on desktop, tablet and phone.
 class CanvasToolbar extends StatelessWidget {
+  static const height = 52.0;
+
   const CanvasToolbar({
     super.key,
     required this.vm,
     required this.viewportSize,
     required this.onBack,
+    required this.onSidebar,
     required this.onMenuVisibility,
     required this.onInsertImage,
     required this.onSettings,
@@ -28,6 +31,7 @@ class CanvasToolbar extends StatelessWidget {
   final CanvasViewModel vm;
   final Size viewportSize;
   final Widget? navigation;
+  final VoidCallback onSidebar;
   final VoidCallback onBack, onInsertImage, onSettings, onPreamble, onExportPdf;
   final VoidCallback? onCamera;
   final ValueChanged<bool> onMenuVisibility;
@@ -42,12 +46,12 @@ class CanvasToolbar extends StatelessWidget {
     child: IconTheme(
       data: const IconThemeData(color: PasteColors.ink, size: 22),
       child: SizedBox(
-        height: 52,
+        height: height,
         width: double.infinity,
         child: LayoutBuilder(
           builder: (context, constraints) {
             // Keep all actions reachable even in a small split-screen window.
-            final minWidth = navigation == null ? 346.0 : 592.0;
+            final minWidth = navigation == null ? 390.0 : 696.0;
             return FittedBox(
               fit: BoxFit.scaleDown,
               child: SizedBox(
@@ -75,7 +79,7 @@ class CanvasToolbar extends StatelessWidget {
     final panelWidth = (width - 24).clamp(240.0, 332.0);
     final desktop = Theme.of(context).platform != TargetPlatform.android;
     final compact = navigation == null;
-    final showZoom = width >= 880;
+    final showZoom = width >= (desktop ? 916 : 880);
     final showPaste = desktop && width >= 760;
     final showTitle = width >= 740;
 
@@ -87,6 +91,25 @@ class CanvasToolbar extends StatelessWidget {
             : MainAxisAlignment.start,
         children: [
           _Button('返回文库', const Icon(Icons.arrow_back_rounded), onBack),
+          _Button(
+            vm.sidebarOpen ? '关闭侧边栏' : '打开侧边栏',
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: vm.sidebarOpen ? PasteColors.tabBarBg : null,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Transform.flip(
+                flipX: true,
+                child: Icon(
+                  Icons.view_sidebar_outlined,
+                  color: vm.sidebarOpen ? PasteColors.readerAccent : null,
+                ),
+              ),
+            ),
+            onSidebar,
+          ),
           if (showTitle)
             Expanded(
               child: Padding(
@@ -347,6 +370,7 @@ class PageNavigation extends StatelessWidget {
     required this.page,
     required this.viewportSize,
     required this.onNotes,
+    required this.onSearch,
     required this.onMenuVisibility,
     required this.onDelete,
   });
@@ -354,7 +378,7 @@ class PageNavigation extends StatelessWidget {
   final CanvasViewModel vm;
   final int page;
   final Size viewportSize;
-  final VoidCallback onNotes;
+  final VoidCallback onNotes, onSearch;
   final ValueChanged<bool> onMenuVisibility;
   final ValueChanged<PageLayout> onDelete;
 
@@ -397,6 +421,11 @@ class PageNavigation extends StatelessWidget {
   Widget build(BuildContext context) {
     final total = vm.layout.pages.length;
     final current = vm.layout.pages.elementAtOrNull(page);
+    final searchLabel = switch (Theme.of(context).platform) {
+      TargetPlatform.android || TargetPlatform.iOS => '正文搜索',
+      TargetPlatform.macOS => '正文搜索 (⌘F)',
+      _ => '正文搜索 (Ctrl+F)',
+    };
     return IconTheme(
       data: const IconThemeData(color: PasteColors.ink, size: 22),
       child: Row(
@@ -459,6 +488,11 @@ class PageNavigation extends StatelessWidget {
               () => vm.setFocusMode(!vm.focusMode, viewportSize),
             ),
           _Button('批注', const Icon(Icons.sticky_note_2_outlined), onNotes),
+          _Button(
+            searchLabel,
+            const Icon(Icons.search_rounded),
+            vm.isLoading ? null : onSearch,
+          ),
         ],
       ),
     );

@@ -4,8 +4,9 @@ use anyhow::{Result, anyhow};
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use paste_model::{
     CanvasSizeMode, CanvasState, Highlight, ImageBlock, NoteBlock, NoteFormat, NoteStyle,
-    PageAction, PaperBackground, RectPt, SheetConfig, SpatialAnchor, Stroke, StrokeTool,
-    StrokeTransform, decode_stroke_points, encode_stroke_points, now_ms,
+    PageAction, PageBatch, PageBatchAction, PaperBackground, RectPt, SheetConfig, SpatialAnchor,
+    Stroke, StrokeTool, StrokeTransform, decode_stroke_points, encode_stroke_points, new_id,
+    now_ms,
 };
 use std::sync::RwLock;
 
@@ -79,6 +80,57 @@ impl CanvasCrdt {
             .write()
             .unwrap()
             .edit(&self.doc, source_count, target, action)
+    }
+
+    pub fn insert_pdfs(&self, source_count: u32, after: &str, files: Vec<(String, u32)>) -> Result<()> {
+        self.order.write().unwrap().insert_pdfs(&self.doc, source_count, after, files)
+    }
+
+    pub fn edit_pages(&self, source_count: u32, batch: PageBatch) -> Result<()> {
+        let original = (batch.action == PageBatchAction::Copy).then(|| self.snapshot());
+        let copies = self
+            .order
+            .write()
+            .unwrap()
+            .edit_batch(&self.doc, source_count, batch)?;
+        let Some(original) = original else {
+            return Ok(());
+        };
+        // Each annotation must be independently editable on the copied sheet.
+        // Image data stays content-addressed. Remap links to copied notes.
+        let mut links = std::collections::HashMap::new();
+        for mut note in original.notes {
+            if let Some(&index) = copies.get(&note.anchor.page_index) {
+                let id = new_id();
+                links.insert(note.id, id.clone());
+                note.id = id;
+                note.anchor.page_index = index;
+                self.upsert_note(&note)?;
+            }
+        }
+        for mut h in original.highlights {
+            if let Some(&index) = copies.get(&h.page_index) {
+                h.id = new_id();
+                h.page_index = index;
+                h.linked_note_id = h.linked_note_id.and_then(|id| links.get(&id).cloned());
+                self.upsert_highlight(&h)?;
+            }
+        }
+        for mut stroke in original.strokes {
+            if let Some(&index) = copies.get(&stroke.page_index) {
+                stroke.id = new_id();
+                stroke.page_index = index;
+                self.upsert_stroke(&stroke)?;
+            }
+        }
+        for mut image in original.images {
+            if let Some(&index) = copies.get(&image.page_index) {
+                image.id = new_id();
+                image.page_index = index;
+                self.upsert_image(&image)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn update_pdf_page_count(&self, count: u32) -> Result<()> {
@@ -411,6 +463,7 @@ impl CanvasCrdt {
                         x_pt: 540.0,
                         y_pt: 80.0,
                         width_pt: 320.0,
+                        min_height_pt: None,
                         target_rect: None,
                         show_connector: true,
                     });
@@ -468,6 +521,7 @@ impl CanvasCrdt {
             item_id: self.item_id.clone(),
             sheet_config: self.get_sheet_config(),
             pages: order.pages.clone(),
+            pdf_sources: order.pdf_sources.clone(),
             preamble: self.get_preamble(),
             strokes,
             highlights,
@@ -481,6 +535,85 @@ impl CanvasCrdt {
 mod tests {
     use super::*;
     use paste_model::StrokePoint;
+
+    #[test]
+    fn concurrent_page_copy_and_cut_replay_with_independent_annotations() {
+        let a = CanvasCrdt::with_peer_id("paper".into(), 1).unwrap();
+        a.upsert_highlight(&Highlight {
+            id: "h".into(),
+            page_index: 1,
+            selected_text: "sample".into(),
+            rects: vec![],
+            color_argb: 0x66FFFF00,
+            linked_note_id: None,
+            created_at: 0,
+        })
+        .unwrap();
+        let b = CanvasCrdt::with_peer_id("paper".into(), 2).unwrap();
+        b.import_bytes(&a.export_snapshot().unwrap()).unwrap();
+        let base = a.version_vector();
+        let select = |action| PageBatch {
+            action,
+            page_ids: vec!["source:1".into()],
+            before: Some("source:0".into()),
+        };
+        a.edit_pages(3, select(PageBatchAction::Copy)).unwrap();
+        b.edit_pages(3, select(PageBatchAction::Move)).unwrap();
+        let da = a.export_updates_since(&base).unwrap();
+        let db = b.export_updates_since(&base).unwrap();
+        a.import_bytes(&db).unwrap();
+        b.import_bytes(&da).unwrap();
+        let first = a.snapshot();
+        let second = b.snapshot();
+        assert_eq!(first.pages, second.pages);
+        assert_eq!(first.pages.len(), 4);
+        assert_eq!(first.highlights.len(), 2);
+        assert_ne!(
+            first.highlights[0].page_index,
+            first.highlights[1].page_index
+        );
+        for h in first.highlights {
+            assert_eq!(first.pages[h.page_index as usize].source_index, 1);
+            assert_eq!(second.highlights.iter().find(|x| x.id == h.id), Some(&h));
+        }
+        let all = PageBatch {
+            action: PageBatchAction::Delete,
+            page_ids: first.pages.iter().map(|p| p.id.clone()).collect(),
+            before: None,
+        };
+        assert!(a.edit_pages(3, all).is_err());
+        assert_eq!(a.snapshot().pages, first.pages);
+    }
+
+    #[test]
+    fn concurrent_imports_keep_copies_bound_to_their_pdf() {
+        let a = CanvasCrdt::with_peer_id("paper".into(), 10).unwrap();
+        let b = CanvasCrdt::with_peer_id("paper".into(), 20).unwrap();
+        let mut copies = Vec::new();
+        for (peer, sha) in [(&a, "a".repeat(64)), (&b, "b".repeat(64))] {
+            peer.insert_pdfs(2, "source:0", vec![(sha.clone(), 2)]).unwrap();
+            let inserted = peer.snapshot().pages[2].id.clone();
+            peer.edit_pages(2, PageBatch {
+                action: PageBatchAction::Copy,
+                page_ids: vec![inserted],
+                before: None,
+            }).unwrap();
+            copies.push((peer.snapshot().pages.last().unwrap().id.clone(), sha));
+        }
+        let original = a.export_snapshot().unwrap();
+        a.import_bytes(&b.export_snapshot().unwrap()).unwrap();
+        b.import_bytes(&original).unwrap();
+        let state = a.snapshot();
+        assert_eq!(state.pages, b.snapshot().pages);
+        assert_eq!(state.pdf_sources, b.snapshot().pdf_sources);
+        assert_eq!(state.pages.len(), 8);
+        for (id, sha) in copies {
+            let copy = state.pages.iter().find(|p| p.id == id).unwrap();
+            let source = state.pdf_sources.iter().find(|p| p.sha256 == sha).unwrap();
+            assert_eq!(copy.source_index, source.start + 1);
+            assert!(!copy.is_blank);
+        }
+    }
 
     #[test]
     fn concurrent_insertions_keep_their_own_notes_after_merge_and_reopen() {
@@ -498,6 +631,7 @@ mod tests {
                     x_pt: 5.0,
                     y_pt: 5.0,
                     width_pt: 120.0,
+                    min_height_pt: None,
                     target_rect: None,
                     show_connector: false,
                 },
@@ -538,6 +672,7 @@ mod tests {
                 x_pt: 550.0,
                 y_pt: 120.0,
                 width_pt: 340.0,
+                min_height_pt: None,
                 target_rect: Some(RectPt::new(100.0, 120.0, 300.0, 40.0)),
                 show_connector: true,
             },

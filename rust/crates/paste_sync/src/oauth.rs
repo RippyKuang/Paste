@@ -1,4 +1,5 @@
 use crate::config::GoogleAuthTokens;
+use crate::google_http::{self, network_error};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use paste_model::now_ms;
@@ -112,10 +113,25 @@ struct TokenEndpointResponse {
 }
 
 fn oauth_http_client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("PasteAcademicReader/0.2")
-        .build()?)
+    google_http::client(GOOGLE_TOKEN_ENDPOINT, Duration::from_secs(25))
+}
+
+fn request_tokens(form: &[(&str, String)]) -> Result<TokenEndpointResponse> {
+    let resp = oauth_http_client()?
+        .post(GOOGLE_TOKEN_ENDPOINT)
+        .form(form)
+        .send()
+        .map_err(network_error)?;
+    let status = resp.status();
+    if status.is_success() {
+        return resp.json().map_err(network_error);
+    }
+    let body = resp.json::<serde_json::Value>().unwrap_or_default();
+    match body["error"].as_str() {
+        Some("invalid_grant") => Err(anyhow!("Google 授权已失效，请重新连接 Google Drive")),
+        Some("invalid_client") => Err(anyhow!("请检查 Google OAuth 客户端 ID 和密钥")),
+        _ => Err(anyhow!("Google 授权失败（HTTP {}），请稍后重试", status.as_u16())),
+    }
 }
 
 pub fn exchange_code_for_tokens(
@@ -136,17 +152,10 @@ pub fn exchange_code_for_tokens(
         form.push(("client_secret", secret.to_string()));
     }
 
-    let client = oauth_http_client()?;
-    let resp = client.post(GOOGLE_TOKEN_ENDPOINT).form(&form).send()?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        return Err(anyhow!("Google OAuth token exchange failed ({status}): {body}"));
-    }
-    let parsed: TokenEndpointResponse = resp.json()?;
+    let parsed = request_tokens(&form)?;
     let expires_in = parsed.expires_in.unwrap_or(3500).max(60);
     let expires_at_ms = now_ms() + expires_in * 1000;
-    let email = fetch_google_drive_email(&client, &parsed.access_token).ok().flatten();
+    let email = fetch_google_drive_email(&parsed.access_token).ok().flatten();
 
     Ok(GoogleAuthTokens {
         access_token: parsed.access_token,
@@ -176,17 +185,10 @@ pub fn refresh_access_token(
         form.push(("client_secret", secret.to_string()));
     }
 
-    let client = oauth_http_client()?;
-    let resp = client.post(GOOGLE_TOKEN_ENDPOINT).form(&form).send()?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        return Err(anyhow!("Google OAuth token refresh failed ({status}): {body}"));
-    }
-    let parsed: TokenEndpointResponse = resp.json()?;
+    let parsed = request_tokens(&form)?;
     let expires_in = parsed.expires_in.unwrap_or(3500).max(60);
     let email = existing.account_email.clone().or_else(|| {
-        fetch_google_drive_email(&client, &parsed.access_token)
+        fetch_google_drive_email(&parsed.access_token)
             .ok()
             .flatten()
     });
@@ -201,18 +203,13 @@ pub fn refresh_access_token(
     })
 }
 
-fn fetch_google_drive_email(
-    client: &reqwest::blocking::Client,
-    access_token: &str,
-) -> Result<Option<String>> {
-    let resp = client
-        .get(GOOGLE_DRIVE_ABOUT_ENDPOINT)
-        .bearer_auth(access_token)
-        .send()?;
+fn fetch_google_drive_email(access_token: &str) -> Result<Option<String>> {
+    let client = google_http::client(GOOGLE_DRIVE_ABOUT_ENDPOINT, Duration::from_secs(25))?;
+    let resp = google_http::get(&client, GOOGLE_DRIVE_ABOUT_ENDPOINT, access_token)?;
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: serde_json::Value = resp.json()?;
+    let val: serde_json::Value = resp.json().map_err(network_error)?;
     Ok(val
         .get("user")
         .and_then(|u| u.get("emailAddress"))

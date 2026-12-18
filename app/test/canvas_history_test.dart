@@ -49,6 +49,40 @@ void main() {
   });
   Future<CanvasStateModel> saved() => repo.loadCanvas(vm.item.id);
 
+  test('Inline formulas keep the same ink as the full note, including fraction denominators', () async {
+    vm = create(item);
+    await vm.initialize(size, 1);
+
+    Future<int> ink(ui.Image image) async {
+      final rgba = (await image.toByteData())!.buffer.asUint8List();
+      var sum = 0;
+      for (var i = 3; i < rgba.length; i += 4) {
+        sum += rgba[i];
+      }
+      image.dispose();
+      return sum;
+    }
+
+    for (final (format, source) in [
+      (NoteFormat.markdown, r'$\frac{1}{2}$'),
+      (NoteFormat.typst, r'$1/2$'),
+      (NoteFormat.markdown, r'$x^2_y$'),
+      (NoteFormat.typst, '#text[gyp]'),
+    ]) {
+      final fragment = await vm.renderNoteFragment(format, source);
+      final note = await repo.renderNoteBlock(
+        format: format,
+        source: source,
+        preamble: '',
+        widthPt: 340,
+        dpiScale: 3,
+      );
+      final ratio = await ink(fragment.image!) / await ink(note.image!);
+      // A change of subpixel alignment can change the antialiased edges.
+      expect(ratio, closeTo(1, .08), reason: source);
+    }
+  });
+
   test('Mixed undo and redo preserve note edits, image data and stacking across page changes', () async {
     vm = create(item);
     await vm.initialize(size, 1);
@@ -282,8 +316,223 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.linux),
   );
 
+  Finder getOutline() => find.byKey(const ValueKey('note-outline'));
+
   testWidgets(
-    'Canvas Ctrl+Z works with the note panel open and respects text-field undo',
+    'An inline note keeps the canvas width, supports dragging, and saves both dimensions',
+    (tester) async {
+      await openScreen(tester);
+      final paper = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SpatialPaperAndInkPainter,
+      );
+      final area = tester.getRect(paper);
+      final outline = getOutline();
+      const mouse = ui.PointerDeviceKind.mouse;
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.tapAt(point(tester, 140, 180), kind: mouse);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(paper), area);
+      final id = vm.editingNoteId!;
+      final field = find.byType(TextField);
+      expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
+      expect(tester.getRect(outline).contains(tester.getCenter(field)), isTrue);
+      final box = tester.widget<DecoratedBox>(outline);
+      expect((box.decoration as BoxDecoration).color, isNull);
+      await tester.enterText(field, '原位 **编辑**');
+      await tester.pumpAndSettle();
+      final start = tester.getRect(outline);
+      final zoom = vm.zoom;
+      final anchor = vm.editingNote!.anchor;
+      await tester.dragFrom(
+        start.bottomRight - const Offset(4, 4),
+        const Offset(50, 72),
+        kind: mouse,
+      );
+      await tester.pumpAndSettle();
+      final resized = tester.getRect(outline);
+      expect(resized.width - start.width, closeTo(50, 1));
+      expect(resized.height - start.height, closeTo(72, 5));
+      expect(vm.editingNote!.anchor.minHeightPt, greaterThan(60));
+      final afterResize = vm.editingNote!.anchor;
+      await tester.dragFrom(
+        resized.topLeft + const Offset(48, 0),
+        const Offset(22, 28),
+        kind: mouse,
+      );
+      await tester.pumpAndSettle();
+      final moved = tester.getRect(outline);
+      expect(moved.left - resized.left, closeTo(22, 1));
+      expect(moved.top - resized.top, closeTo(28, 1));
+      expect(vm.editingNote!.content, '原位 **编辑**');
+      await tester.tapAt(area.bottomRight - const Offset(25, 25), kind: mouse);
+      await tester.pumpAndSettle();
+      expect(outline, findsNothing);
+      expect(field, findsNothing);
+      final restored = (await saved()).notes.single;
+      expect(restored.content, '原位 **编辑**');
+      expect(restored.anchor.xPt, closeTo(anchor.xPt + 22 / zoom, .01));
+      expect(restored.anchor.widthPt, closeTo(afterResize.widthPt, .01));
+      expect(
+        restored.anchor.minHeightPt,
+        closeTo(afterResize.minHeightPt, .01),
+      );
+      await tester.tapAt(moved.center, kind: mouse);
+      await tester.pumpAndSettle();
+      expect(vm.selectedNoteId, id);
+      expect(outline, findsOneWidget);
+      expect(field, findsNothing);
+      await tester.tapAt(moved.center, kind: mouse);
+      await tester.pumpAndSettle();
+      expect(vm.editingNoteId, id);
+      await tester.tap(find.byTooltip('完成编辑'));
+      await tester.pumpAndSettle();
+      expect(vm.selectedNoteId, isNull);
+      await tester.runAsync(vm.undo);
+      await tester.pumpAndSettle();
+      expect(vm.canvas.notes.single.anchor.xPt, anchor.xPt);
+      await tester.runAsync(vm.undo);
+      await tester.pumpAndSettle();
+      expect(vm.canvas.notes.single.anchor.minHeightPt, 0);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'Markdown and Typst render inside one field, preserving source offsets and IME composition',
+    (tester) async {
+      await openScreen(tester);
+      await tester.runAsync(
+        () => vm.createNoteAtScreen(const Offset(190, 210)),
+      );
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField);
+      final controller = tester.widget<TextField>(field).controller!;
+      final expression = find.descendant(
+        of: field,
+        matching: find.byType(RawImage),
+      );
+      const markdown =
+          '# 推导\n**Bold** and 🐈\n'
+          r'$$\sum_{i=1}^n i$$';
+      await tester.enterText(field, markdown);
+      await tester.pump();
+      Future<void> settleExpression() async {
+        await tester.pump(const Duration(milliseconds: 160));
+        for (int i = 0; i < 25 && expression.evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 12)),
+          );
+          await tester.pump();
+        }
+        expect(expression, findsOneWidget);
+        expect(
+          tester.getRect(getOutline()).contains(tester.getCenter(expression)),
+          isTrue,
+        );
+      }
+
+      await settleExpression();
+      TextSpan spans() => controller.buildTextSpan(
+        context: tester.element(field),
+        style: const TextStyle(fontSize: 12),
+        withComposing: true,
+      );
+      expect(
+        spans().toPlainText(includeSemanticsLabels: false).length,
+        markdown.length,
+      );
+      expect(
+        spans().children!.whereType<TextSpan>().any(
+          (s) => s.text == 'Bold' && s.style?.fontWeight == FontWeight.bold,
+        ),
+        isTrue,
+      );
+      await tester.tap(expression, kind: ui.PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(controller.selection.baseOffset, markdown.length - 2);
+      expect(expression, findsOneWidget);
+      expect(controller.text, markdown);
+      controller.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: markdown.length,
+      );
+      await tester.pump();
+      expect(spans().toPlainText(), markdown);
+      await tester.tap(find.text('Typst'));
+      await tester.pumpAndSettle();
+      expect(vm.editingNote!.format, NoteFormat.typst);
+      const typst =
+          '= 证明\n'
+          '\$\n  x^2 + y^2\n\$';
+      await tester.enterText(field, typst);
+      await tester.pump();
+      await settleExpression();
+      const composing = TextEditingValue(
+        text: '中文输入\n$typst',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 0, end: 4),
+      );
+      tester.testTextInput.updateEditingValue(composing);
+      await tester.pump();
+      expect(controller.value, composing);
+      expect(
+        spans().children!.whereType<TextSpan>().any(
+          (s) =>
+              s.text == '中文输入' &&
+              s.style?.decoration == TextDecoration.underline,
+        ),
+        isTrue,
+      );
+      expect(expression, findsOneWidget);
+      await tester.tap(find.byTooltip('完成编辑'));
+      await tester.pumpAndSettle();
+      expect((await saved()).notes.single.content, composing.text);
+      expect(getOutline(), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'A phone keyboard leaves the inline editor accessible on the sheet',
+    (tester) async {
+      await openScreen(tester, view: const Size(360, 700));
+      vm.setTool(CanvasTool.placeNote);
+      await tester.pump();
+      await tester.tapAt(const Offset(100, 460));
+      await tester.pumpAndSettle();
+      expect(vm.editingNoteId, isNotNull);
+      await tester.enterText(find.byType(TextField), '点按编辑');
+      await tester.pumpAndSettle();
+      final notePoint = tester.getCenter(getOutline());
+      await tester.tap(find.byTooltip('完成编辑'));
+      await tester.pumpAndSettle();
+      await tester.tapAt(notePoint);
+      await tester.pumpAndSettle();
+      expect(vm.selectedNoteId, isNotNull);
+      await tester.tapAt(notePoint);
+      await tester.pumpAndSettle();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(getOutline()).bottom, lessThan(380));
+      expect(tester.getRect(getOutline()).left, greaterThanOrEqualTo(0));
+      expect(tester.getRect(getOutline()).right, lessThanOrEqualTo(360));
+      await tester.enterText(find.byType(TextField), '中文笔记\n' * 20);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(getOutline()).bottom, lessThan(380));
+      expect(vm.editingNote!.content, '中文笔记\n' * 20);
+      await tester.tap(find.byTooltip('删除笔记块'));
+      await tester.pumpAndSettle();
+      expect((await saved()).notes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'Canvas Ctrl+Z works with an inline note open and respects text-field undo',
     (tester) async {
       await openScreen(tester);
       await tester.runAsync(

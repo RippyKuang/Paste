@@ -252,6 +252,10 @@ class PdfPageMetrics {
 
 enum PageAction { insertBefore, insertAfter, delete }
 
+enum PageBatchAction { copy, move, delete, restore }
+
+typedef PdfSource = ({String sha256, int start, int count});
+
 class CanvasPage {
   const CanvasPage({
     required this.id,
@@ -300,12 +304,22 @@ class DocumentLayout {
     required this.worldWidthPt,
     required this.worldHeightPt,
     this.isInfinite = false,
+    this.activeSheet,
   });
 
   final List<PageLayout> pages;
   final double worldWidthPt;
   final double worldHeightPt;
   final bool isInfinite;
+
+  /// An infinite standalone sheet occupies its own plane. Finite pages and
+  /// documents with PDF pages remain in one continuous scrollable layout.
+  final int? activeSheet;
+
+  bool displays(int index) =>
+      index >= 0 &&
+      index < pages.length &&
+      (activeSheet == null || activeSheet == index);
 
   ui.Rect? localBounds(int pageIndex) {
     if (isInfinite || pageIndex < 0 || pageIndex >= pages.length) return null;
@@ -317,11 +331,14 @@ class DocumentLayout {
   factory DocumentLayout.standalone(
     SheetConfig config, {
     List<CanvasPage> order = const [],
+    int page = 0,
   }) {
     final count = math.max(1, order.length);
-    final step = config.customHeightPt + config.pageGapPt;
+    final infinite = config.sizeMode == CanvasSizeMode.infinite;
+    final step = infinite ? 0.0 : config.customHeightPt + config.pageGapPt;
     return DocumentLayout(
-      isInfinite: config.sizeMode == CanvasSizeMode.infinite,
+      isInfinite: infinite,
+      activeSheet: infinite ? page.clamp(0, count - 1) : null,
       pages: [
         for (var i = 0; i < count; i++)
           PageLayout(
@@ -410,9 +427,36 @@ class DocumentLayout {
   }
 
   ui.Offset? pageLocalToWorld(int pageIndex, double localX, double localY) {
-    if (pageIndex < 0 || pageIndex >= pages.length) return null;
+    if (!displays(pageIndex)) return null;
     final p = pages[pageIndex];
     return ui.Offset(p.pdfWorldRect.x + localX, p.pdfWorldRect.y + localY);
+  }
+
+  // Sheets are stacked in display order, even when their PDF sources are
+  // reordered. Seek by the bottom edge so different heights and gaps work.
+  int _firstPageEndingAtOrAfter(double y) {
+    var lo = 0;
+    var hi = pages.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (pages[mid].sheetWorldRect.maxY < y) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  Iterable<PageLayout> pagesBetween(double top, double bottom) sync* {
+    if (activeSheet case final page?) {
+      yield pages[page];
+      return;
+    }
+    for (var i = _firstPageEndingAtOrAfter(top); i < pages.length; i++) {
+      if (pages[i].sheetWorldRect.y > bottom) break;
+      yield pages[i];
+    }
   }
 
   ({int pageIndex, double localX, double localY})? worldToPageLocal(
@@ -421,25 +465,27 @@ class DocumentLayout {
     bool nearest = false,
   }) {
     if (pages.isEmpty) return null;
-    PageLayout? match;
-    for (final p in pages) {
-      final sheet = p.sheetWorldRect;
-      if (worldY >= sheet.y &&
-          worldY <= sheet.maxY &&
-          (isInfinite ||
-              nearest ||
-              (worldX >= sheet.x && worldX <= sheet.maxX))) {
-        match = p;
-        break;
+    if (activeSheet case final page?) {
+      return (pageIndex: page, localX: worldX, localY: worldY);
+    }
+    final index = _firstPageEndingAtOrAfter(worldY);
+    var match = index == pages.length ? pages.last : pages[index];
+    final sheet = match.sheetWorldRect;
+    // Navigation may need a page in a gap. A pen or note drop must hit paper.
+    if (!nearest && !isInfinite) {
+      if (index == pages.length ||
+          worldY < sheet.y ||
+          worldX < sheet.x ||
+          worldX > sheet.maxX) {
+        return null;
+      }
+    } else if (worldY < sheet.y && index > 0) {
+      final previous = pages[index - 1];
+      if (worldY - previous.sheetWorldRect.center.dy <=
+          sheet.center.dy - worldY) {
+        match = previous;
       }
     }
-    // Navigation may need a page in a gap. A pen or note drop must hit paper.
-    if (match == null && !isInfinite && !nearest) return null;
-    match ??= pages.reduce((a, b) {
-      final da = (a.sheetWorldRect.center.dy - worldY).abs();
-      final db = (b.sheetWorldRect.center.dy - worldY).abs();
-      return da <= db ? a : b;
-    });
     return (
       pageIndex: match.pageIndex,
       localX: worldX - match.pdfWorldRect.x,
@@ -724,6 +770,7 @@ class SpatialAnchor {
     required this.xPt,
     required this.yPt,
     this.widthPt = 360.0,
+    this.minHeightPt = 0,
     this.targetRect,
     this.showConnector = true,
   });
@@ -732,6 +779,9 @@ class SpatialAnchor {
   final double xPt;
   final double yPt;
   final double widthPt;
+
+  /// Extra room reserved by dragging a vertical handle. Text can grow past it.
+  final double minHeightPt;
   final RectPt? targetRect;
   final bool showConnector;
 
@@ -740,6 +790,7 @@ class SpatialAnchor {
     double? xPt,
     double? yPt,
     double? widthPt,
+    double? minHeightPt,
     RectPt? targetRect,
     bool? showConnector,
   }) => SpatialAnchor(
@@ -747,6 +798,7 @@ class SpatialAnchor {
     xPt: xPt ?? this.xPt,
     yPt: yPt ?? this.yPt,
     widthPt: widthPt ?? this.widthPt,
+    minHeightPt: minHeightPt ?? this.minHeightPt,
     targetRect: targetRect ?? this.targetRect,
     showConnector: showConnector ?? this.showConnector,
   );
@@ -756,6 +808,7 @@ class SpatialAnchor {
     xPt: (json['xPt'] as num).toDouble(),
     yPt: (json['yPt'] as num).toDouble(),
     widthPt: (json['widthPt'] as num?)?.toDouble() ?? 360.0,
+    minHeightPt: (json['minHeightPt'] as num?)?.toDouble() ?? 0,
     targetRect: json['targetRect'] != null
         ? RectPt.fromJson(json['targetRect'] as Map<String, dynamic>)
         : null,
@@ -767,6 +820,7 @@ class SpatialAnchor {
     'xPt': xPt,
     'yPt': yPt,
     'widthPt': widthPt,
+    if (minHeightPt > 0) 'minHeightPt': minHeightPt,
     'targetRect': targetRect?.toJson(),
     'showConnector': showConnector,
   };
@@ -990,6 +1044,7 @@ class CanvasStateModel {
     required this.itemId,
     this.sheetConfig = const SheetConfig(),
     this.pages = const [],
+    this.pdfSources = const [],
     this.preamble = '',
     this.strokes = const [],
     this.highlights = const [],
@@ -1000,6 +1055,7 @@ class CanvasStateModel {
   final String itemId;
   final SheetConfig sheetConfig;
   final List<CanvasPage> pages;
+  final List<PdfSource> pdfSources;
   final String preamble;
   final List<StrokeModel> strokes;
   final List<HighlightModel> highlights;
@@ -1017,6 +1073,7 @@ class CanvasStateModel {
     itemId: itemId,
     sheetConfig: sheetConfig ?? this.sheetConfig,
     pages: pages,
+    pdfSources: pdfSources,
     preamble: preamble ?? this.preamble,
     strokes: strokes ?? this.strokes,
     highlights: highlights ?? this.highlights,
@@ -1027,6 +1084,14 @@ class CanvasStateModel {
   factory CanvasStateModel.fromJson(Map<String, dynamic> json) =>
       CanvasStateModel(
         itemId: json['itemId'] as String,
+        pdfSources: [
+          for (final src in (json['pdfSources'] as List? ?? const []))
+            (
+              sha256: src['sha256'] as String,
+              start: src['start'] as int,
+              count: src['count'] as int,
+            ),
+        ],
         pages: ((json['pages'] as List<dynamic>?) ?? const [])
             .map((e) => CanvasPage.fromJson(e as Map<String, dynamic>))
             .toList(),

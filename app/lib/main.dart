@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,8 +14,10 @@ import 'data/repositories/canvas_repository.dart';
 import 'data/repositories/library_repository.dart';
 import 'data/repositories/sync_repository.dart';
 import 'data/services/android_platform_service.dart';
+import 'data/services/browser_connector.dart';
 import 'data/services/clipboard_image_service.dart';
 import 'data/services/paste_ffi_service.dart';
+import 'data/services/translation_service.dart';
 import 'domain/models/library_models.dart';
 import 'domain/models/sync_models.dart';
 import 'ui/core/responsive.dart';
@@ -22,6 +26,7 @@ import 'ui/features/canvas/view_models/canvas_view_model.dart';
 import 'ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'ui/features/library/view_models/library_view_model.dart';
 import 'ui/features/library/views/library_screen.dart';
+import 'ui/features/library/widgets/connector_dialog.dart';
 import 'ui/features/sync/view_models/sync_view_model.dart';
 import 'ui/features/sync/views/sync_settings_dialog.dart';
 
@@ -35,13 +40,33 @@ Future<void> main() async {
 
   final ffi = PasteFfiService.open(vaultDir);
   await AndroidPlatformService.instance.loadFingerAction();
-  runApp(PasteApp(ffi: ffi));
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks([
+      'ECDICT',
+    ], await rootBundle.loadString('assets/dictionary/LICENSE'));
+  });
+  final translator = TranslationService.open(
+    File(p.join(supportDir.path, 'translation_mode')),
+  );
+  runApp(
+    PasteApp(
+      ffi: ffi,
+      translator: translator,
+      connectorFile: File(p.join(supportDir.path, 'browser_clients')),
+    ),
+  );
 }
 
 class PasteApp extends StatefulWidget {
-  const PasteApp({super.key, required this.ffi});
-
+  const PasteApp({
+    super.key,
+    required this.ffi,
+    required this.translator,
+    this.connectorFile,
+  });
+  final File? connectorFile;
   final PasteFfiService ffi;
+  final TranslationService translator;
 
   @override
   State<PasteApp> createState() => _PasteAppState();
@@ -54,6 +79,7 @@ class _PasteAppState extends State<PasteApp> {
   late final ClipboardImageService _clipboardService;
   late final LibraryViewModel _libraryVm;
   late final SyncViewModel _syncVm;
+  BrowserConnector? _connector;
 
   /// Open paper tabs (Zotero 7 document tabs), kept alive in an IndexedStack.
   final List<CanvasViewModel> _openTabs = [];
@@ -75,6 +101,13 @@ class _PasteAppState extends State<PasteApp> {
     _syncVm = SyncViewModel(repository: _syncRepo)
       ..onRemoteChangesPulled = _handleRemoteChangesPulled
       ..initialize();
+    if (!PasteBreakpoints.isMobileOs && widget.connectorFile != null) {
+      _connector = BrowserConnector(
+        repository: _libraryRepo,
+        clientsFile: widget.connectorFile!,
+        onChanged: _libraryVm.reloadSilently,
+      )..initialize();
+    }
   }
 
   void _reconcileOpenTabs(List<LiteratureItem> items) {
@@ -85,8 +118,10 @@ class _PasteAppState extends State<PasteApp> {
       final item = byId[tab.item.id];
       if (item == null) {
         _closeTab(i, refresh: false);
-      } else if (tab.item.title != item.title) {
-        setState(() => tab.updateTitle(item.title));
+      } else if (tab.item.title != item.title ||
+          (tab.item.pdfSha256 == null && item.pdfSha256 != null)) {
+        final path = tab.pdfPath ?? _libraryVm.resolvePdfPath(item);
+        setState(() => tab.updateLibraryItem(item, path));
       }
     }
   }
@@ -115,14 +150,13 @@ class _PasteAppState extends State<PasteApp> {
 
   void _openCanvas(LiteratureItem item, {int? initialPage}) {
     if (item.deleted) return;
+    _libraryVm.recordRead(item.id);
     final existingIdx = _openTabs.indexWhere((t) => t.item.id == item.id);
     if (existingIdx >= 0) {
       setState(() {
         _activeTabIndex = existingIdx + 1;
       });
-      if (initialPage != null) {
-        _openTabs[existingIdx].requestJumpToPage(initialPage);
-      }
+      _openTabs[existingIdx].reopenFromLibrary(pageIndex: initialPage);
       return;
     }
 
@@ -136,6 +170,7 @@ class _PasteAppState extends State<PasteApp> {
       pdfPath: pdfPath,
       repository: _canvasRepo,
       clipboardService: _clipboardService,
+      translator: widget.translator,
       initialPage: initialPage,
       onDemandFetchItem: fetchOnOpen ? _fetchItemOnDemand : null,
     );
@@ -167,8 +202,10 @@ class _PasteAppState extends State<PasteApp> {
       tab.dispose();
     }
     _openTabs.clear();
+    _connector?.dispose();
     _syncVm.dispose();
     _libraryVm.dispose();
+    widget.translator.dispose();
     widget.ffi.dispose();
     super.dispose();
   }
@@ -193,17 +230,24 @@ class _PasteAppState extends State<PasteApp> {
           canPop: _activeTabIndex == 0,
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop && _activeTabIndex > 0) {
-              _switchToLibraryTab();
+              final reader = _openTabs[_activeTabIndex - 1];
+              if (reader.sidebarOpen) {
+                reader.setSidebarOpen(false);
+              } else {
+                _switchToLibraryTab();
+              }
             }
           },
           child: CallbackShortcuts(
             bindings: {
-              const SingleActivator(LogicalKeyboardKey.keyW, control: true):
-                  () {
-                    if (_activeTabIndex > 0) {
-                      _closeTab(_activeTabIndex - 1);
-                    }
-                  },
+              const SingleActivator(
+                LogicalKeyboardKey.keyW,
+                control: true,
+              ): () {
+                if (_activeTabIndex > 0) {
+                  _closeTab(_activeTabIndex - 1);
+                }
+              },
             },
             child: Scaffold(
               backgroundColor: PasteColors.surface,
@@ -223,6 +267,12 @@ class _PasteAppState extends State<PasteApp> {
                             LibraryScreen(
                               viewModel: _libraryVm,
                               onOpenCanvas: _openCanvas,
+                              onOpenConnector: _connector == null
+                                  ? null
+                                  : () => showConnectorDialog(
+                                      innerContext,
+                                      _connector!,
+                                    ),
                               onOpenSyncSettings: () =>
                                   _openSyncSettings(innerContext),
                               mobileSyncAction: isCompact
@@ -294,7 +344,11 @@ class _PasteAppState extends State<PasteApp> {
                       label: tab.item.title,
                       maxWidth: 260,
                       active: _activeTabIndex == uiIdx,
-                      onTap: () => setState(() => _activeTabIndex = uiIdx),
+                      onTap: () {
+                        if (_activeTabIndex == uiIdx) return;
+                        _libraryVm.recordRead(tab.item.id);
+                        setState(() => _activeTabIndex = uiIdx);
+                      },
                       onClose: () => _closeTab(idx),
                     );
                   },

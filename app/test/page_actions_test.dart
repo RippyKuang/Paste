@@ -118,6 +118,62 @@ void main() {
   });
 
   test(
+    'Fast scrolling cancels obsolete pages and sharpens the final preview',
+    () async {
+      const size = ui.Size(960, 240);
+      final dir = Directory.systemTemp.createTempSync('paste_scroll_');
+      final ffi = PasteFfiService.open(dir.path);
+      final library = LibraryRepository(ffi: ffi);
+      final paper = await library.seedDemoWorkspace();
+      final vm = CanvasViewModel(
+        item: paper,
+        pdfPath: library.resolvePdfPath(paper.pdfSha256),
+        repository: CanvasRepository(ffi: ffi),
+        clipboardService: ClipboardImageService(),
+      );
+      addTearDown(() {
+        vm.dispose();
+        ffi.dispose();
+        dir.deleteSync(recursive: true);
+      });
+
+      await vm.initialize(size, 1);
+      expect(vm.pdfDoc!.pages, hasLength(2));
+      vm.fitReadingView(size);
+      final first = vm.layout.pages.first.pdfWorldRect;
+      final last = vm.layout.pages.last.pdfWorldRect;
+      void scrollTo(double top) {
+        vm.panBy(ui.Offset(0, -vm.worldToScreen(0, top).dy), size);
+      }
+
+      // Leave and reenter the same render window while earlier requests are
+      // still running. The first page should stay evicted after settling.
+      for (var i = 0; i < 6; i++) {
+        scrollTo(first.y);
+        scrollTo(last.maxY - 240);
+      }
+      final finalPan = vm.pan;
+      final widths = <int>{};
+      void recordWidth() {
+        final image = vm.pdfImageForPage(1);
+        if (image != null) widths.add(image.width);
+      }
+
+      vm.viewportRepaint.addListener(recordWidth);
+      for (var i = 0; i < 200 && widths.length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      vm.viewportRepaint.removeListener(recordWidth);
+      expect(widths, hasLength(2));
+      expect(widths.last, greaterThan(widths.first));
+      expect(vm.pdfImageForPage(0), isNull);
+      expect(vm.pdfImageForPage(1)!.width, widths.last);
+      expect(vm.currentVisiblePage(size), 1);
+      expect(vm.pan, finalPan);
+    },
+  );
+
+  test(
     'Attaching a PDF after inserting a sheet keeps every source page',
     () async {
       final dir = Directory.systemTemp.createTempSync('paste_pages_attach_');

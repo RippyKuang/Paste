@@ -69,6 +69,7 @@ pub enum ReadingStatus {
     Reading,
     Read,
     Reproducing,
+    Reproduced,
 }
 
 impl ReadingStatus {
@@ -78,6 +79,7 @@ impl ReadingStatus {
             Self::Reading => "reading",
             Self::Read => "read",
             Self::Reproducing => "reproducing",
+            Self::Reproduced => "reproduced",
         }
     }
 
@@ -86,6 +88,7 @@ impl ReadingStatus {
             "reading" => Self::Reading,
             "read" => Self::Read,
             "reproducing" => Self::Reproducing,
+            "reproduced" => Self::Reproduced,
             _ => Self::Unread,
         }
     }

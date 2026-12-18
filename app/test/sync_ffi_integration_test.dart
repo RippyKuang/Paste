@@ -12,6 +12,26 @@ import 'package:paste_app/domain/models/sync_models.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('Closing a vault waits for outstanding background calls', () async {
+    final root = await Directory.systemTemp.createTemp('paste_worker_');
+    final ffi = PasteFfiService.open(root.path);
+    try {
+      expect(SyncRepository(ffi: ffi).isRunning, isFalse);
+      final calls = Future.wait([
+        ffi.invokeInBackground('vault_info', {}),
+        ffi.invokeInBackground('sync_get_status', {}),
+      ]);
+      ffi.dispose();
+      expect(() => ffi.invoke('vault_info'), throwsA(isA<PasteFfiException>()));
+      final replies = await calls;
+      expect(replies[0]['root'], root.path);
+      expect(replies[1]['isSyncing'], false);
+    } finally {
+      ffi.dispose();
+      await root.delete(recursive: true);
+    }
+  });
+
   test(
     'End-to-end Dart <-> Rust FFI multi-device incremental sync & concurrent CRDT merge',
     () async {
@@ -87,6 +107,7 @@ void main() {
         // 3. Concurrent offline edits on Device A and Device B
         // Device B (tablet): stars item + adds stylus ink stroke
         await libB.setItemStarred(demo.id, true);
+        await libB.setItemReadingStatus(demo.id, ReadingStatus.reproduced);
         const tabletStroke = StrokeModel(
           id: 'tablet_stroke_sync_1',
           pageIndex: 2,
@@ -137,6 +158,8 @@ void main() {
         final finalItemB = (await libB.getItem(demo.id))!;
         expect(finalItemA.starred, isTrue);
         expect(finalItemB.starred, isTrue);
+        expect(finalItemA.readingStatus, ReadingStatus.reproduced);
+        expect(finalItemB.readingStatus, ReadingStatus.reproduced);
         expect(finalItemA.tagIds, contains('tag_sde'));
         expect(finalItemB.tagIds, contains('tag_sde'));
 

@@ -49,6 +49,11 @@ static void my_application_activate(GApplication* application) {
   }
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  // Keep Flutter's default renderer. Forcing Skia can present black frames
+  // when PDF textures are uploaded on NVIDIA/X11.
+  // Keep scroll animation ticks independent of GTK's presentation work.
+  fl_dart_project_set_ui_thread_policy(
+      project, FL_UI_THREAD_POLICY_RUN_ON_SEPARATE_THREAD);
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 

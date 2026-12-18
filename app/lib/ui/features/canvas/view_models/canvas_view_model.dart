@@ -2,10 +2,9 @@ import 'dart:async';
 import 'dart:convert' show jsonEncode;
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -15,10 +14,15 @@ import '../../../../data/services/android_platform_service.dart';
 import '../../../../data/services/clipboard_image_service.dart';
 import '../../../../data/services/paste_ffi_service.dart'
     show PasteFfiException;
+import '../../../../data/services/translation_service.dart';
 import '../../../../domain/models/canvas_models.dart';
 import '../../../../domain/models/library_models.dart';
+import '../../../../domain/models/pdf_text.dart';
 import '../../../core/responsive.dart';
 import 'canvas_history.dart';
+import 'canvas_search.dart';
+import 'pdf_page_cache.dart';
+import 'pdf_outline.dart';
 
 enum CanvasTool {
   panSelect(LogicalKeyboardKey.keyV),
@@ -48,8 +52,6 @@ enum InkShape { line, rectangle, ellipse }
 enum LassoHitPart { moveBody, deleteButton }
 
 enum SheetEdge { left, right, top, bottom }
-
-enum NoteHitPart { body, editButton, deleteButton, resizeRight }
 
 enum ImageHitPart { body, deleteButton, resizeBottomRight }
 
@@ -162,11 +164,14 @@ class CanvasViewModel extends ChangeNotifier {
     required String? pdfPath,
     required CanvasRepository repository,
     required ClipboardImageService clipboardService,
+    TranslationService? translator,
     this.initialPage,
     this.onDemandFetchItem,
   }) : _item = item,
        _repo = repository,
+       translator = translator ?? TranslationService(),
        _clipboard = clipboardService {
+    this.translator.addListener(notifyListeners);
     _pdfPath = pdfPath;
     if (item.isStandaloneNote) _tool = CanvasTool.pen;
   }
@@ -177,8 +182,13 @@ class CanvasViewModel extends ChangeNotifier {
   LiteratureItem _item;
   LiteratureItem get item => _item;
 
-  void updateTitle(String title) {
-    _item = item.copyWith(title: title);
+  void updateLibraryItem(LiteratureItem updated, String? path) {
+    _item = updated;
+    // A connector import can finish downloading after its record was opened.
+    if (path != null && _pdfPath == null && _pdfDoc == null) {
+      _pdfPath = path;
+      if (!_isLoading) unawaited(reloadFromSync());
+    }
     notifyListeners();
   }
 
@@ -188,12 +198,146 @@ class CanvasViewModel extends ChangeNotifier {
   final Future<String?> Function(LiteratureItem item)? onDemandFetchItem;
   final CanvasRepository _repo;
   final ClipboardImageService _clipboard;
+  final TranslationService translator;
 
   CanvasStateModel _canvas = const CanvasStateModel(itemId: '');
   CanvasStateModel get canvas => _canvas;
 
   PdfDocument? _pdfDoc;
   PdfDocument? get pdfDoc => _pdfDoc;
+
+  bool _sidebarOpen = false;
+  bool get sidebarOpen => _sidebarOpen;
+  // Remember the reader's choice when a phone closes the sidebar on jump.
+  bool preferPageThumbnails = false;
+  Future<List<PdfOutlineNode>>? _outline;
+  final outlineProgress = ValueNotifier<double?>(null);
+  bool outlineHasText = false;
+
+  // Stable source indices address both the paper and any imported PDFs.
+  // Keep PDFium documents separate to avoid flattening bookmarks and text.
+  final _attachments = <String, PdfDocument>{};
+  List<PdfPage?> _sources = const [];
+  List<PdfPage?> get sourcePages => _sources;
+  int get _sourceCount => item.isStandaloneNote
+      ? 1
+      : _pdfDoc?.pages.length ?? math.max(1, item.pageCount);
+
+  Future<void> _loadSources(CanvasStateModel state) async {
+    if (item.isStandaloneNote) return;
+    if (_pdfDoc == null && _pdfPath != null && File(_pdfPath!).existsSync()) {
+      final doc = await PdfDocument.openFile(_pdfPath!);
+      if (_disposed || _pdfDoc != null) {
+        await doc.dispose();
+        if (_disposed) return;
+      } else {
+        _pdfDoc = doc;
+      }
+    }
+    final count = state.pdfSources.isEmpty
+        ? _sourceCount
+        : state.pdfSources.last.start + state.pdfSources.last.count;
+    final pages = List<PdfPage?>.filled(count, null);
+    final primary = _pdfDoc?.pages;
+    if (primary != null) {
+      pages.setRange(0, math.min(count, primary.length), primary);
+    }
+    for (final source in state.pdfSources) {
+      if (_disposed) return;
+      final sha = source.sha256;
+      if (!_attachments.containsKey(sha)) {
+        final path = _repo.localPdfPath(sha);
+        if (path == null) continue;
+        try {
+          final doc = await PdfDocument.openFile(path);
+          if (_disposed ||
+              _attachments.containsKey(sha) ||
+              doc.pages.length != source.count) {
+            await doc.dispose();
+            if (_disposed) return;
+          } else {
+            _attachments[sha] = doc;
+          }
+        } catch (e) {
+          debugPrint('Failed to read inserted PDF: $e');
+        }
+      }
+      final extra = _attachments[sha]?.pages;
+      if (extra != null && extra.length == source.count) {
+        pages.setRange(source.start, source.start + source.count, extra);
+      }
+    }
+    if (_disposed || listEquals(pages, _sources)) return;
+    _outline = null;
+    outlineProgress.value = null;
+    outlineHasText = false;
+    _pdfPageTexts.clear();
+    _pdfTextsInFlight.clear();
+    _pdfPages.clear();
+    _tileRequest?.cancel();
+    _clearHighResTile();
+    _sources = pages;
+    _pageMetrics = [
+      for (final (i, p) in pages.indexed)
+        PdfPageMetrics(
+          pageIndex: i,
+          widthPt: p?.width ?? 595,
+          heightPt: p?.height ?? 842,
+        ),
+    ];
+    if (state.pdfSources.any((s) => pages[s.start] == null)) {
+      _flash('部分插入的 PDF 尚未下载，请同步后重试');
+    }
+  }
+
+  Future<List<PdfOutlineNode>> loadReaderOutline() {
+    if (_disposed) return Future.value(const []);
+    return _outline ??= Pdfrx.runAsBackgroundWork(() => _readOutline(_sources));
+  }
+
+  Future<List<PdfOutlineNode>> _readOutline(List<PdfPage?> pages) async {
+    final entries = <PdfOutlineNode>[];
+    final docs = <int, PdfDocument>{
+      0: ?_pdfDoc,
+      for (final src in _canvas.pdfSources)
+        src.start: ?_attachments[src.sha256],
+    };
+    bool cancelled() => _disposed || _sources != pages;
+    for (final MapEntry(key: start, value: doc) in docs.entries) {
+      if (cancelled()) return const [];
+      final native = await readBookmarks(doc, start);
+      if (cancelled()) return const [];
+      if (native.isNotEmpty) {
+        entries.addAll(native);
+        continue;
+      }
+      final index = PdfHeadingIndex();
+      outlineProgress.value = start / pages.length;
+      for (var i = 0; i < doc.pages.length; i++) {
+        final source = start + i;
+        try {
+          await index.scanPage(doc, i);
+        } catch (e) {
+          debugPrint('Cannot read outline page ${i + 1}: $e');
+        }
+        if (cancelled()) return const [];
+        if (i % 5 == 4 || i == doc.pages.length - 1) {
+          outlineProgress.value = (source + 1) / pages.length;
+          await Future<void>.delayed(Duration.zero);
+          if (cancelled()) return const [];
+        }
+      }
+      outlineHasText |= index.hasText;
+      entries.addAll(index.build(start: start));
+    }
+    return entries;
+  }
+
+  void setSidebarOpen(bool open) {
+    if (_sidebarOpen == open || _disposed) return;
+    _sidebarOpen = open;
+    notifyListeners();
+  }
 
   List<PdfPageMetrics> _pageMetrics = const [];
   DocumentLayout _layout = const DocumentLayout(
@@ -210,8 +354,11 @@ class CanvasViewModel extends ChangeNotifier {
   ui.Offset _pan = const ui.Offset(40, 24);
   ui.Offset get pan => _pan;
 
+  final _sheetViews = <String, ({ui.Offset pan, double zoom})>{};
   double _zoom = 0.85;
   double get zoom => _zoom;
+  // A manual zoom may happen to equal a fit scale, especially at the limits.
+  bool _fitOnResize = false;
 
   double _dpr = 1.75;
   double get _effectiveDpr => math.max(_dpr, 1.75);
@@ -275,7 +422,14 @@ class CanvasViewModel extends ChangeNotifier {
 
   FingerAction get fingerAction => AndroidPlatformService.instance.fingerAction;
 
-  // Phone / narrow-pane reading focus mode (fits PDF full-width + edge note badges)
+  bool get _isDesktop => switch (defaultTargetPlatform) {
+    TargetPlatform.linux ||
+    TargetPlatform.macOS ||
+    TargetPlatform.windows => true,
+    _ => false,
+  };
+
+  // Whether the reader is focused on the PDF body.
   bool _focusMode = false;
   bool get focusMode => _focusMode;
 
@@ -334,20 +488,24 @@ class CanvasViewModel extends ChangeNotifier {
       activeInkSegments.lastOrNull ?? const [];
   int _lastPointTimeMs = 0;
 
-  // Permanent base PDF page textures (high-DPI capped up to 3600px)
-  final Map<int, ui.Image> _pdfBaseImages = {};
-  final Map<int, double> _pdfBaseScales = {};
-  final Set<int> _pdfBaseInFlight = {};
-  ui.Image? pdfImageForPage(int pageIndex) => _pdfBaseImages[pageIndex];
+  // Panning within a page and uploading a texture can repaint the canvas
+  // without rebuilding the tool panels and page controls.
+  final _viewportRepaint = ValueNotifier<int>(0);
+  Listenable get viewportRepaint => _viewportRepaint;
+  late final _pdfPages = PdfPageCache(() => _viewportRepaint.value++);
+  ui.Image? pdfImageForPage(int pageIndex) => _pdfPages[pageIndex];
 
   // Crisp viewport-clipped sub-region PDF tile when zoom exceeds base page DPI
   HighResPdfTile? _highResTile;
   HighResPdfTile? get highResTile => _highResTile;
-  int _highResTileSeq = 0;
+  PdfPageRenderCancellationToken? _tileRequest;
 
   // Loaded PDF page raw text for selection + search indexing
   final Map<int, PdfPageRawText> _pdfPageTexts = {};
-  final Set<int> _pdfTextsInFlight = {};
+  final _pdfTextsInFlight = <int, Future<PdfPageRawText?>>{};
+  CanvasSearch? _search;
+  CanvasSearch? get search => _search;
+  Timer? _searchDebounce;
 
   // Active PDF text selection state
   int? _selPage;
@@ -382,6 +540,9 @@ class CanvasViewModel extends ChangeNotifier {
   // Selected & Editing note / image state
   String? _selectedNoteId;
   String? get selectedNoteId => _selectedNoteId;
+  NoteBlockModel? get selectedNote => _selectedNoteId == null
+      ? null
+      : _canvas.notes.where((n) => n.id == _selectedNoteId).firstOrNull;
 
   String? _editingNoteId;
   String? get editingNoteId => _editingNoteId;
@@ -441,45 +602,40 @@ class CanvasViewModel extends ChangeNotifier {
       if (_disposed) return;
       _canvas = await _repo.loadCanvas(item.id);
       if (_disposed) return;
-      if (item.isStandaloneNote) {
-        _pageMetrics = const [];
-      } else if (_pdfPath != null && File(_pdfPath!).existsSync()) {
-        _pdfDoc = await PdfDocument.openFile(_pdfPath!);
-        _pageMetrics = [
-          for (var i = 0; i < _pdfDoc!.pages.length; i++)
-            PdfPageMetrics(
-              pageIndex: i,
-              widthPt: _pdfDoc!.pages[i].width,
-              heightPt: _pdfDoc!.pages[i].height,
-            ),
-        ];
-      } else {
-        final pages = math.max(1, item.pageCount);
-        _pageMetrics = [
-          for (var i = 0; i < pages; i++)
-            PdfPageMetrics(pageIndex: i, widthPt: 595.0, heightPt: 842.0),
-        ];
+      if (!missingPdf &&
+          onDemandFetchItem != null &&
+          _canvas.pdfSources.any((s) => _repo.localPdfPath(s.sha256) == null)) {
+        try {
+          await onDemandFetchItem!(item);
+          if (_disposed) return;
+          _canvas = await _repo.loadCanvas(item.id);
+        } catch (e) {
+          debugPrint('On-demand PDF fetch skipped: $e');
+        }
       }
+      if (_disposed) return;
+      await _loadSources(_canvas);
+      if (_disposed) return;
 
       _recomputeLayout();
-      final isCompact = viewportSize.width < PasteBreakpoints.compactMax;
-      _focusMode = isCompact && !item.isStandaloneNote;
       final targetPage = _pendingJumpPage ?? initialPage;
       _pendingJumpPage = null;
-      if (item.isStandaloneNote) {
-        fitCanvas(viewportSize);
-      } else if (isCompact) {
-        fitPdfBody(viewportSize);
+      // The window may have resized while fetching or opening the PDF.
+      final size = _lastViewportSize;
+      if (item.isStandaloneNote || _isDesktop) {
+        fitCanvas(size);
+      } else if (size.width < PasteBreakpoints.compactMax) {
+        fitPdfBody(size);
       } else {
-        fitReadingView(viewportSize);
+        fitReadingView(size);
       }
       if (targetPage != null) {
-        jumpToPage(targetPage, viewportSize);
+        jumpToPage(targetPage, size);
       }
       _isLoading = false;
       notifyListeners();
 
-      ensureVisiblePagesRendered(viewportSize);
+      ensureVisiblePagesRendered(size);
       for (final img in _canvas.images) {
         unawaited(_ensureImageDecoded(img));
       }
@@ -490,7 +646,7 @@ class CanvasViewModel extends ChangeNotifier {
     }
   }
 
-  void _recomputeLayout() {
+  void _recomputeLayout({int page = 0}) {
     if (item.isStandaloneNote) {
       // A fresh CRDT defaults to PDF margins, which have no meaning here.
       if (_canvas.sheetConfig.sizeMode == CanvasSizeMode.margins) {
@@ -503,6 +659,7 @@ class CanvasViewModel extends ChangeNotifier {
       _layout = DocumentLayout.standalone(
         _canvas.sheetConfig,
         order: _canvas.pages,
+        page: page,
       );
       return;
     }
@@ -539,8 +696,11 @@ class CanvasViewModel extends ChangeNotifier {
     if (!latest.images.any((img) => img.id == _selectedImageId)) {
       _selectedImageId = null;
     }
+    final oldId = oldPages.elementAtOrNull(current)?.id;
+    final retained = latest.pages.indexWhere((p) => p.id == oldId);
     _canvas = latest;
-    _recomputeLayout();
+    _recomputeLayout(page: retained < 0 ? current : retained);
+    _refreshSearch();
     final pages = _layout.pages;
     if (oldPages.isEmpty || pages.isEmpty) return;
     if (oldPages.length == pages.length &&
@@ -550,6 +710,10 @@ class CanvasViewModel extends ChangeNotifier {
 
     final positions = {for (final p in pages) p.id: p.pageIndex};
     _history.remapPages(oldPages, positions);
+    _sheetViews.removeWhere((id, _) => !positions.containsKey(id));
+    if (_layout.activeSheet case final active?) {
+      if (pages[active].id != oldId) _restoreSheetView(pages[active].id);
+    }
     _resetTextSelection();
     _noteBeforeDrag = null;
     _imageBeforeDrag = null;
@@ -590,7 +754,7 @@ class CanvasViewModel extends ChangeNotifier {
       if (_disposed) return;
       final latest = await _repo.editPage(
         item.id,
-        sourceCount: item.isStandaloneNote ? 1 : _pageMetrics.length,
+        sourceCount: _sourceCount,
         pageId: page.id,
         action: action,
       );
@@ -612,18 +776,139 @@ class CanvasViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> exportPdf(
-    Future<Uri?> Function(File file, String name) save,
+  Future<Set<String>> insertPdfs(
+    List<String> paths,
+    String after,
+    Size viewportSize,
   ) async {
+    if (_disposed ||
+        !canExport ||
+        _pdfDoc == null ||
+        paths.isEmpty ||
+        _activeInk != null ||
+        _lastEraseWorld != null) {
+      return {};
+    }
+    _editingPages = true;
+    notifyListeners();
+    try {
+      final files = <(String, int)>[];
+      // Validate every file before committing the batch. The file picker may
+      // return temporary paths, so reopen the vault copies for actual reading.
+      for (final path in paths) {
+        final doc = await PdfDocument.openFile(path);
+        try {
+          if (doc.pages.isEmpty) throw const FormatException('PDF 中没有可插入的页面');
+          files.add((path, doc.pages.length));
+        } finally {
+          await doc.dispose();
+        }
+        if (_disposed) return {};
+      }
+      if (_pendingTextId != null) await _flushNoteEdits();
+      if (_disposed) return {};
+      final latest = await _repo.insertPdfs(
+        item.id,
+        sourceCount: _sourceCount,
+        after: after,
+        files: files,
+      );
+      if (_disposed) return {};
+      await _loadSources(latest);
+      if (_disposed) return {};
+      _applyCanvasSnapshot(latest);
+      final pages = _layout.pages;
+      final start = pages.indexWhere((p) => p.id == after) + 1;
+      final count = files.fold<int>(0, (n, file) => n + file.$2);
+      jumpToPage(start, viewportSize);
+      return pages.skip(start).take(count).map((p) => p.id).toSet();
+    } catch (e) {
+      if (!_disposed) _flash('导入失败，请检查 PDF 是否损坏或需要密码。');
+      debugPrint('Could not insert PDF: $e');
+      return {};
+    } finally {
+      _editingPages = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<bool> editPages(
+    Set<String> ids,
+    PageBatchAction action,
+    Size viewportSize, {
+    String? before,
+  }) async {
+    if (_disposed ||
+        !canExport ||
+        _activeInk != null ||
+        _lastEraseWorld != null ||
+        ids.isEmpty) {
+      return false;
+    }
+    final old = _layout.pages;
+    final first = old.indexWhere((page) => ids.contains(page.id));
+    if ((first < 0 && action != PageBatchAction.restore) ||
+        (action == PageBatchAction.delete && ids.length >= old.length)) {
+      return false;
+    }
+    _editingPages = true;
+    try {
+      if (_pendingTextId != null) await _flushNoteEdits();
+      if (_disposed) return false;
+      final latest = await _repo.editPages(
+        item.id,
+        sourceCount: _sourceCount,
+        pageIds: ids,
+        action: action,
+        before: before,
+      );
+      if (_disposed) return false;
+      final previousIds = old.map((p) => p.id).toSet();
+      final previousNotes = _canvas.notes.map((n) => n.id).toSet();
+      _applyCanvasSnapshot(latest);
+      _editingNoteId = _selectedNoteId = _selectedImageId = null;
+      final pages = _layout.pages;
+      final target = switch (action) {
+        PageBatchAction.restore || PageBatchAction.copy => pages.indexWhere(
+          (p) => !previousIds.contains(p.id),
+        ),
+        PageBatchAction.move => pages.indexWhere((p) => p.id == old[first].id),
+        PageBatchAction.delete => math.min(first, pages.length - 1),
+      };
+      jumpToPage(target, viewportSize);
+      for (final note in latest.notes) {
+        if (!previousNotes.contains(note.id)) unawaited(renderNote(note));
+      }
+      for (final image in latest.images) {
+        unawaited(_ensureImageDecoded(image));
+      }
+      return true;
+    } catch (e) {
+      if (!_disposed) _flash('页面操作失败：$e');
+      return false;
+    } finally {
+      _editingPages = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> exportPdf(
+    Future<Uri?> Function(File file, String name) save, {
+    Set<String>? selectedIds,
+  }) async {
     if (!canExport || _disposed) return;
     _exporting = true;
     notifyListeners();
     try {
       if (_pendingTextId != null) await _flushNoteEdits();
       if (_disposed) return;
-      if (item.pdfSha256 != null &&
-          _pdfDoc == null &&
-          _layout.pages.any((p) => p.hasPdf)) {
+      if ((item.pdfSha256 != null || _canvas.pdfSources.isNotEmpty) &&
+          _layout.pages.any(
+            (p) =>
+                p.hasPdf &&
+                _sources.elementAtOrNull(p.pdfIndex!) == null &&
+                (selectedIds?.contains(p.id) ?? true),
+          )) {
         _flash('请先下载原始 PDF 附件后再导出');
         return;
       }
@@ -634,12 +919,17 @@ class CanvasViewModel extends ChangeNotifier {
       final stem = title.isEmpty
           ? 'Paste'
           : String.fromCharCodes(title.runes.take(56));
-      final name = item.isStandaloneNote ? '$stem.pdf' : '$stem-批注.pdf';
+      final name = selectedIds != null
+          ? '$stem-选页.pdf'
+          : item.isStandaloneNote
+          ? '$stem.pdf'
+          : '$stem-批注.pdf';
       final result = await _repo.withExportedPdf(
         itemId: item.id,
         title: item.title,
         pdfPath: _pdfPath,
         layout: _layout,
+        selectedIds: selectedIds,
         save: (file) async => _disposed ? null : save(file, name),
       );
       if (!_disposed && result != null) _flash('PDF 已导出');
@@ -662,19 +952,7 @@ class CanvasViewModel extends ChangeNotifier {
       final latest = await _repo.loadCanvas(item.id);
       if (_disposed) return;
 
-      if (_pdfDoc == null && pdfPath != null && File(pdfPath!).existsSync()) {
-        try {
-          _pdfDoc = await PdfDocument.openFile(pdfPath!);
-          _pageMetrics = [
-            for (var i = 0; i < _pdfDoc!.pages.length; i++)
-              PdfPageMetrics(
-                pageIndex: i,
-                widthPt: _pdfDoc!.pages[i].width,
-                heightPt: _pdfDoc!.pages[i].height,
-              ),
-          ];
-        } catch (_) {}
-      }
+      await _loadSources(latest);
 
       if (_disposed) return;
       _applyCanvasSnapshot(latest);
@@ -691,12 +969,14 @@ class CanvasViewModel extends ChangeNotifier {
     }
   }
 
-  void requestJumpToPage(int pageIndex) {
+  /// Reopening a paper from the library is distinct from switching reader tabs.
+  void reopenFromLibrary({int? pageIndex}) {
     if (_layout.pages.isEmpty) {
       _pendingJumpPage = pageIndex;
       return;
     }
-    jumpToPage(pageIndex, _lastViewportSize);
+    if (_isDesktop && !item.isStandaloneNote) fitCanvas(_lastViewportSize);
+    if (pageIndex != null) jumpToPage(pageIndex, _lastViewportSize);
   }
 
   // ---- Coordinate Conversions & Camera ----
@@ -708,11 +988,20 @@ class CanvasViewModel extends ChangeNotifier {
       ui.Offset((screen.dx - _pan.dx) / _zoom, (screen.dy - _pan.dy) / _zoom);
 
   void panBy(ui.Offset screenDelta, Size viewportSize) {
+    if (_disposed || screenDelta == ui.Offset.zero) return;
     _lastViewportSize = viewportSize;
+    final page = currentVisiblePage(viewportSize);
     _pan += screenDelta;
-    notifyListeners();
-    ensureVisiblePagesRendered(viewportSize);
-    _scheduleHighResLod(viewportSize);
+    if (page != currentVisiblePage(viewportSize) ||
+        _selectionDraft != null ||
+        _selectedHighlightId != null ||
+        !_isDesktop) {
+      notifyListeners();
+    } else {
+      _viewportRepaint.value++;
+    }
+    ensureVisiblePagesRendered(viewportSize, moving: true);
+    _scheduleHighResLod(viewportSize, afterPan: true);
   }
 
   void zoomAt(ui.Offset focalScreen, double scaleFactor, Size viewportSize) {
@@ -722,6 +1011,7 @@ class CanvasViewModel extends ChangeNotifier {
     if ((newZoom - oldZoom).abs() < 1e-5) return;
 
     final focalWorld = screenToWorld(focalScreen);
+    _fitOnResize = false;
     _zoom = newZoom;
     _pan = ui.Offset(
       focalScreen.dx - focalWorld.dx * _zoom,
@@ -738,10 +1028,16 @@ class CanvasViewModel extends ChangeNotifier {
     _scheduleHighResLod(viewportSize, rerenderNotes: true);
   }
 
-  void _scheduleHighResLod(Size viewportSize, {bool rerenderNotes = false}) {
+  void _scheduleHighResLod(
+    Size viewportSize, {
+    bool rerenderNotes = false,
+    bool afterPan = false,
+  }) {
+    _tileRequest?.cancel();
     _lodDebounce?.cancel();
     _lodDebounce = Timer(const Duration(milliseconds: 130), () {
       if (_disposed) return;
+      if (afterPan) ensureVisiblePagesRendered(_lastViewportSize);
       if (_zoom > 1.15) {
         _renderHighResViewportTile(viewportSize);
       }
@@ -751,7 +1047,7 @@ class CanvasViewModel extends ChangeNotifier {
     });
   }
 
-  /// Comfortable initial reading view: keeps PDF body razor-sharp at 105%–175%
+  /// Side-by-side reading view: keeps PDF body razor-sharp at 105%–175%
   /// scale (~54% viewport width) while preserving left margin clearance and
   /// spacious right-hand derivation area.
   void fitReadingView(Size viewportSize) {
@@ -760,6 +1056,8 @@ class CanvasViewModel extends ChangeNotifier {
     if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
     final page = _layout.pages[currentVisiblePage(viewportSize)];
     if (!page.hasPdf) return fitCanvas(viewportSize);
+    _focusMode = false;
+    _fitOnResize = false;
     final pdf = page.pdfWorldRect;
     _zoom = ((viewportSize.width * 0.54) / math.max(100.0, pdf.w)).clamp(
       1.05,
@@ -774,20 +1072,31 @@ class CanvasViewModel extends ChangeNotifier {
     _scheduleHighResLod(viewportSize);
   }
 
+  double _canvasZoom(Size size) =>
+      ((size.width - 56) / math.max(100.0, _layout.worldWidthPt)).clamp(
+        .25,
+        1.8,
+      );
+
+  double _bodyZoom(Size size, RectPt pdf) {
+    final padding = size.width < PasteBreakpoints.compactMax ? 16.0 : 96.0;
+    return ((size.width - padding) / math.max(100.0, pdf.w)).clamp(.45, 2.8);
+  }
+
   void fitCanvas(Size viewportSize) {
     _lastViewportSize = viewportSize;
     if (_layout.pages.isEmpty || viewportSize.width <= 0) return;
-    final sheetW = math.max(100.0, _layout.worldWidthPt);
+    _focusMode = false;
+    _fitOnResize = _layout.activeSheet == null;
     final sheet =
         _layout.pages[currentVisiblePage(viewportSize)].sheetWorldRect;
-    if (item.isStandaloneNote &&
-        _layout.isInfinite &&
-        _layout.pages.length == 1) {
+    if (_layout.activeSheet != null) {
       _zoom = 1;
       _pan = ui.Offset.zero;
     } else {
-      _zoom = ((viewportSize.width - 56) / sheetW).clamp(0.25, 1.8);
-      final centeredX = (viewportSize.width - sheetW * _zoom) * 0.5;
+      _zoom = _canvasZoom(viewportSize);
+      final centeredX =
+          (viewportSize.width - _layout.worldWidthPt * _zoom) * 0.5;
       _pan = ui.Offset(centeredX, _pagePanY(sheet, viewportSize));
     }
     _clearHighResTile();
@@ -806,6 +1115,7 @@ class CanvasViewModel extends ChangeNotifier {
     _lastViewportSize = viewportSize;
     final newZoom = (_zoom * scaleFactor).clamp(0.15, 6.0);
     final focalWorld = screenToWorld(focalScreen);
+    if (newZoom != _zoom) _fitOnResize = false;
     _zoom = newZoom;
     _pan = ui.Offset(
       focalScreen.dx - focalWorld.dx * _zoom + panDelta.dx,
@@ -821,7 +1131,6 @@ class CanvasViewModel extends ChangeNotifier {
   }
 
   void setFocusMode(bool enabled, Size viewportSize) {
-    _focusMode = enabled;
     if (enabled) {
       fitPdfBody(viewportSize);
     } else {
@@ -837,9 +1146,11 @@ class CanvasViewModel extends ChangeNotifier {
 
   void focusOnNote(NoteBlockModel note, Size viewportSize) {
     _lastViewportSize = viewportSize;
+    _switchSheet(note.pageIndex);
     final rect = noteWorldRect(note);
     if (rect == null) return;
     _focusMode = false;
+    _fitOnResize = false;
     _zoom = ((viewportSize.width * 0.84) / math.max(180.0, rect.w)).clamp(
       0.65,
       2.2,
@@ -849,8 +1160,7 @@ class CanvasViewModel extends ChangeNotifier {
       viewportSize.height * 0.35 - (rect.y + rect.h * 0.5) * _zoom,
     );
     _resetTextSelection();
-    _selectedNoteId = note.id;
-    notifyListeners();
+    selectNote(note.id);
     ensureVisiblePagesRendered(viewportSize);
     _scheduleHighResLod(viewportSize, rerenderNotes: true);
   }
@@ -862,12 +1172,10 @@ class CanvasViewModel extends ChangeNotifier {
     final curIdx = currentVisiblePage(viewportSize);
     final page = _layout.pages[curIdx.clamp(0, _layout.pages.length - 1)];
     if (!page.hasPdf) return fitCanvas(viewportSize);
+    _focusMode = true;
+    _fitOnResize = true;
     final pdf = page.pdfWorldRect;
-    final hPad = viewportSize.width < PasteBreakpoints.compactMax ? 16.0 : 96.0;
-    _zoom = ((viewportSize.width - hPad) / math.max(100.0, pdf.w)).clamp(
-      0.45,
-      2.8,
-    );
+    _zoom = _bodyZoom(viewportSize, pdf);
     final x = (viewportSize.width - pdf.w * _zoom) * 0.5 - pdf.x * _zoom;
     _pan = ui.Offset(x, _pagePanY(pdf, viewportSize));
     notifyListeners();
@@ -885,10 +1193,74 @@ class CanvasViewModel extends ChangeNotifier {
     return top - sheet.y * _zoom;
   }
 
-  void jumpToPage(int pageIndex, Size viewportSize) {
+  void _restoreSheetView(String id) {
+    final view = _sheetViews[id];
+    _fitOnResize = false;
+    _zoom = view?.zoom ?? 1;
+    _pan = view?.pan ?? ui.Offset.zero;
+  }
+
+  void _switchSheet(int pageIndex) {
+    final old = _layout.activeSheet;
+    if (old == null ||
+        old == pageIndex ||
+        pageIndex < 0 ||
+        pageIndex >= _layout.pages.length) {
+      return;
+    }
+    _sheetViews[_layout.pages[old].id] = (pan: _pan, zoom: _zoom);
+    _restoreSheetView(_layout.pages[pageIndex].id);
+    _selectedNoteId = _editingNoteId = _selectedImageId = _hoveredNoteId = null;
+    _selectedStrokeIds.clear();
+    _activeLassoWorld.clear();
+    _recomputeLayout(page: pageIndex);
+  }
+
+  /// Apply geometry during layout, before the toolbar, sidebar and paper paint.
+  /// The reader is already rebuilding, so don't notify listeners from here.
+  void resizeReader(Size previous, Size size, {bool sidebarChanged = false}) {
+    if (_disposed || size.isEmpty) return;
+    _lastViewportSize = size;
+    if (_isLoading || _layout.pages.isEmpty || previous.isEmpty) return;
+    if (!sidebarChanged && (!_isDesktop || _layout.activeSheet != null)) {
+      ensureVisiblePagesRendered(size);
+      return;
+    }
+
+    final page = _layout.pages[currentVisiblePage(previous)];
+    final point = screenToWorld(
+      ui.Offset(previous.width / 2, previous.height * .35),
+    );
+    final oldZoom = _zoom;
+    final fit = _fitOnResize && (!_focusMode || page.hasPdf);
+    final target = _focusMode && page.hasPdf
+        ? page.pdfWorldRect
+        : page.sheetWorldRect;
+    // A freshly opened page stays at its top. After scrolling, preserve the
+    // same world point used by currentVisiblePage, even across many resizes.
+    final atTop = fit && (_pan.dy - _pagePanY(target, previous)).abs() < .001;
+    if (fit) {
+      _zoom = _focusMode ? _bodyZoom(size, target) : _canvasZoom(size);
+    }
+    _pan = ui.Offset(
+      size.width / 2 - (fit ? target.center.dx : point.dx) * _zoom,
+      atTop ? _pagePanY(target, size) : size.height * .35 - point.dy * _zoom,
+    );
+    _clearHighResTile();
+    ensureVisiblePagesRendered(size, moving: true);
+    _scheduleHighResLod(size, afterPan: true, rerenderNotes: oldZoom != _zoom);
+  }
+
+  void jumpToPage(int pageIndex, Size viewportSize, {double? pdfTop}) {
     _lastViewportSize = viewportSize;
     if (pageIndex < 0 || pageIndex >= _layout.pages.length) return;
     _resetTextSelection();
+    _endNoteSelection();
+    if (_layout.activeSheet != null) {
+      _switchSheet(pageIndex);
+      notifyListeners();
+      return;
+    }
     final p = _layout.pages[pageIndex];
     final sheet = p.sheetWorldRect;
     final midX = viewportSize.width * .5;
@@ -899,6 +1271,18 @@ class CanvasViewModel extends ChangeNotifier {
         center > sheet.maxX;
     final nextX = recenter ? midX - sheet.center.dx * _zoom : _pan.dx;
     _pan = ui.Offset(nextX, _pagePanY(sheet, viewportSize));
+    if (pdfTop != null && p.hasPdf && pdfTop.isFinite) {
+      final pdf = p.pdfWorldRect;
+      final y = pdf.maxY - pdfTop.clamp(0.0, pdf.h);
+      // Keep the destination in view even at the bottom of a short page.
+      _pan = ui.Offset(
+        nextX,
+        math.max(
+          32 - y * _zoom,
+          viewportSize.height * .35 - (sheet.maxY - 1) * _zoom,
+        ),
+      );
+    }
     if (!p.hasPdf && _tool == CanvasTool.textSelect) _tool = CanvasTool.pen;
     notifyListeners();
     ensureVisiblePagesRendered(viewportSize);
@@ -927,73 +1311,45 @@ class CanvasViewModel extends ChangeNotifier {
 
   // ---- PDFium Base + High-Zoom Sub-Region Tile Rendering ----
 
-  void ensureVisiblePagesRendered(Size viewportSize) {
-    if (_pdfDoc == null || _layout.pages.isEmpty) return;
-    final topLeft = screenToWorld(ui.Offset.zero);
-    final botRight = screenToWorld(
-      ui.Offset(viewportSize.width, viewportSize.height),
-    );
-    final viewRect = RectPt.fromMinMax(
-      topLeft.dx - 200,
-      topLeft.dy - 400,
-      botRight.dx + 200,
-      botRight.dy + 400,
+  void ensureVisiblePagesRendered(Size viewportSize, {bool moving = false}) {
+    _lastViewportSize = viewportSize;
+    if (_sources.isEmpty || _layout.pages.isEmpty || viewportSize.isEmpty) {
+      return;
+    }
+    final view = ui.Rect.fromPoints(
+      screenToWorld(ui.Offset.zero),
+      screenToWorld(viewportSize.bottomRight(ui.Offset.zero)),
     );
 
-    for (final p in _layout.pages) {
+    // During a scroll a screen-sized preview is enough. Once settled, only
+    // upgrade visible pages. Keep neighboring previews available either way.
+    final preview = (_zoom * _dpr * 1.15).clamp(.4, 2.0);
+    final reading = (_zoom * _effectiveDpr * 2.6).clamp(.8, 4.0);
+    final visible = <int, double>{};
+    final nearby = <int, double>{};
+    for (final p in _layout.pagesBetween(view.top - 400, view.bottom + 400)) {
       final source = p.pdfIndex;
       if (source == null) continue;
-      final intersects =
-          p.sheetWorldRect.y <= viewRect.maxY &&
-          p.sheetWorldRect.maxY >= viewRect.y;
-      if (!intersects) continue;
-
-      if (!_pdfBaseImages.containsKey(source) &&
-          !_pdfBaseInFlight.contains(source)) {
-        _renderPdfBasePage(source);
-      }
-      if (!_pdfPageTexts.containsKey(source) &&
-          !_pdfTextsInFlight.contains(source)) {
-        _loadPdfPageText(source);
+      if (p.pdfWorldRect.toUiRect().overlaps(view)) {
+        visible[source] = moving ? preview : reading;
+      } else {
+        nearby[source] = preview;
       }
     }
-  }
+    _pdfPages.update(_sources, {...visible, ...nearby});
+    if (_highResTile != null && !visible.containsKey(_highResTile!.pageIndex)) {
+      _clearHighResTile();
+    }
 
-  /// Renders a high-DPI base page texture (up to 3600px longest edge, ~288 DPI)
-  /// so pages stay razor-sharp at normal reading zoom and never vanish at any zoom.
-  Future<void> _renderPdfBasePage(int pageIndex) async {
-    final doc = _pdfDoc;
-    if (doc == null || pageIndex >= doc.pages.length) return;
-    _pdfBaseInFlight.add(pageIndex);
-    try {
-      final page = doc.pages[pageIndex];
-      final desiredScale = (2.6 * _effectiveDpr).clamp(2.8, 4.0);
-      final maxSide = math.max(page.width, page.height);
-      final safeScale = math.min(desiredScale, 3600.0 / math.max(1.0, maxSide));
-      final w = (page.width * safeScale).round().clamp(200, 3600);
-      final h = (page.height * safeScale).round().clamp(200, 3600);
-      final pdfImg = await page.render(
-        fullWidth: w.toDouble(),
-        fullHeight: h.toDouble(),
-        width: w,
-        height: h,
-      );
-      if (pdfImg == null || _disposed) {
-        pdfImg?.dispose();
-        return;
+    // Text extraction and indexing compete with PDFium page rendering.
+    // Skip pages passed in a burst, but preload text on either side at rest.
+    if (moving) return;
+    for (final source in visible.keys.followedBy(nearby.keys)) {
+      if (_sources.elementAtOrNull(source) != null &&
+          !_pdfPageTexts.containsKey(source) &&
+          !_pdfTextsInFlight.containsKey(source)) {
+        _pdfTextsInFlight[source] = _loadPdfPageText(source);
       }
-      final decoded = await _decodeBgraPdfImage(pdfImg);
-      if (_disposed) {
-        decoded.dispose();
-        return;
-      }
-      final old = _pdfBaseImages[pageIndex];
-      _pdfBaseImages[pageIndex] = decoded;
-      _pdfBaseScales[pageIndex] = w / math.max(1.0, page.width);
-      old?.dispose();
-      notifyListeners();
-    } finally {
-      _pdfBaseInFlight.remove(pageIndex);
     }
   }
 
@@ -1001,10 +1357,8 @@ class CanvasViewModel extends ChangeNotifier {
   /// of the focused PDF page whenever needed screen DPI exceeds the base texture
   /// (capped safely at 3200x2400px).
   Future<void> _renderHighResViewportTile(Size viewportSize) async {
-    final doc = _pdfDoc;
-    if (doc == null || _layout.pages.isEmpty || _zoom <= 1.15) return;
+    if (_sources.isEmpty || _layout.pages.isEmpty || _zoom <= 1.15) return;
 
-    final seq = ++_highResTileSeq;
     final topLeft = screenToWorld(ui.Offset.zero);
     final botRight = screenToWorld(
       ui.Offset(viewportSize.width, viewportSize.height),
@@ -1030,10 +1384,9 @@ class CanvasViewModel extends ChangeNotifier {
       }
     }
     final pageIdx = bestPage?.pdfIndex;
-    if (bestPage == null || pageIdx == null || pageIdx >= doc.pages.length) {
-      return;
-    }
-    final page = doc.pages[pageIdx];
+    if (bestPage == null || pageIdx == null) return;
+    final page = _sources.elementAtOrNull(pageIdx);
+    if (page == null) return;
     final pdfRect = bestPage.pdfWorldRect;
     final interWorld = pdfRect.toUiRect().intersect(viewRect);
     if (interWorld.isEmpty) return;
@@ -1051,7 +1404,8 @@ class CanvasViewModel extends ChangeNotifier {
     var tileScale = (_zoom * _effectiveDpr * 1.15).clamp(2.4, 8.0);
     if (subW * tileScale > 3200.0) tileScale = 3200.0 / subW;
     if (subH * tileScale > 2400.0) tileScale = 2400.0 / subH;
-    final baseScale = _pdfBaseScales[pageIdx] ?? 0.0;
+    final baseScale =
+        _pdfPages.targetWidth(pageIdx) / math.max(1.0, page.width);
     // Never overlay a softer tile over an already-sharper high-DPI base page
     if (tileScale <= math.max(2.0, baseScale * 1.05)) {
       if (_highResTile != null && _highResTile!.pageIndex == pageIdx) {
@@ -1080,21 +1434,19 @@ class CanvasViewModel extends ChangeNotifier {
         .clamp(1, math.max(1, fullH.ceil() - pxY))
         .toInt();
 
+    final token = _tileRequest = page.createCancellationToken();
     try {
-      final pdfImg = await page.render(
+      final decoded = await page.renderForDisplay(
         x: pxX,
         y: pxY,
         width: pxW,
         height: pxH,
         fullWidth: fullW,
         fullHeight: fullH,
+        cancellationToken: token,
       );
-      if (pdfImg == null || _disposed || seq != _highResTileSeq) {
-        pdfImg?.dispose();
-        return;
-      }
-      final decoded = await _decodeBgraPdfImage(pdfImg);
-      if (_disposed || seq != _highResTileSeq) {
+      if (decoded == null) return;
+      if (_disposed || token.isCanceled) {
         decoded.dispose();
         return;
       }
@@ -1112,51 +1464,134 @@ class CanvasViewModel extends ChangeNotifier {
         zoom: _zoom,
       );
       old?.image.dispose();
-      notifyListeners();
+      _viewportRepaint.value++;
     } catch (_) {
-      // Base page texture stays visible on any transient failure
+      // Base page texture stays visible on any transient failure.
+    } finally {
+      if (_tileRequest == token) _tileRequest = null;
     }
   }
 
-  static Future<ui.Image> _decodeBgraPdfImage(PdfImage pdfImg) {
-    final completer = Completer<ui.Image>();
-    final copy = Uint8List.fromList(pdfImg.pixels);
-    final w = pdfImg.width;
-    final h = pdfImg.height;
-    pdfImg.dispose();
-    ui.decodeImageFromPixels(
-      copy,
-      w,
-      h,
-      ui.PixelFormat.bgra8888,
-      completer.complete,
-    );
-    return completer.future;
-  }
-
-  Future<void> _loadPdfPageText(int pageIndex) async {
-    final doc = _pdfDoc;
-    if (doc == null || pageIndex >= doc.pages.length) return;
-    _pdfTextsInFlight.add(pageIndex);
+  Future<PdfPageRawText?> _loadPdfPageText(
+    int pageIndex, {
+    bool cache = true,
+  }) async {
+    final sources = _sources;
+    final page = sources.elementAtOrNull(pageIndex);
+    if (page == null) return null;
     try {
-      final raw = await doc.pages[pageIndex].loadText();
-      if (raw != null && !_disposed) {
+      final raw = await page.loadText();
+      if (cache && raw != null && !_disposed && _sources == sources) {
         _pdfPageTexts[pageIndex] = raw;
         if (raw.fullText.trim().isNotEmpty) {
           unawaited(_repo.indexPdfPageText(item.id, pageIndex, raw.fullText));
         }
       }
+      return raw;
     } catch (_) {
-      // Ignore pages without text layer
+      // A page without readable text should not stop the rest of the search.
+      return null;
     } finally {
-      _pdfTextsInFlight.remove(pageIndex);
+      if (cache && _sources == sources) _pdfTextsInFlight.remove(pageIndex);
     }
+  }
+
+  // One query owns its results. Closing find or replacing the query also
+  // invalidates any PDFium read currently awaiting completion.
+  void searchText(String input) {
+    _queueSearch(normalizePdfText(input), reveal: true);
+    notifyListeners();
+  }
+
+  void _queueSearch(String query, {required bool reveal}) {
+    _searchDebounce?.cancel();
+    if (query.isEmpty) {
+      _search = null;
+    } else {
+      final search = _search = CanvasSearch(query);
+      _searchDebounce = Timer(const Duration(milliseconds: 150), () {
+        _scanDocument(search, reveal);
+      });
+    }
+  }
+
+  void _refreshSearch() {
+    if (_search case final search?) _queueSearch(search.query, reveal: false);
+  }
+
+  Future<void> _scanDocument(CanvasSearch search, bool reveal) async {
+    if (item.isStandaloneNote) {
+      search.addNotes(_canvas.notes);
+      if (reveal) moveSearch(0);
+    } else if (_sources.isNotEmpty) {
+      for (final page in _layout.pages) {
+        if (_disposed || search != _search) return;
+        final source = page.pdfIndex;
+        if (source == null) continue;
+        // Share visible pages with selection. For unvisited pages retain only
+        // the matching line boxes, not a glyph array for the entire document.
+        final raw =
+            _pdfPageTexts[source] ??
+            await (_pdfTextsInFlight[source] ??
+                _loadPdfPageText(source, cache: false));
+        if (_disposed || search != _search) return;
+        final previous = search.count;
+        if (raw != null) search.addPdfPage(page, raw);
+        if (reveal && previous == 0 && search.count > 0) {
+          moveSearch(0);
+        }
+        if (page.pageIndex % 8 == 7) {
+          notifyListeners();
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+    }
+    if (_disposed || search != _search) return;
+    search.searching = false;
+    notifyListeners();
+  }
+
+  void moveSearch(int delta, {Size? viewportSize}) {
+    final search = _search;
+    if (search == null || search.count == 0) return;
+    search.move(delta);
+    final hit = search.current!;
+    final size = viewportSize ?? _lastViewportSize;
+    _resetTextSelection();
+    _switchSheet(hit.pageIndex);
+    final ui.Rect target;
+    if (hit.noteId case final id?) {
+      final note = _canvas.notes.where((n) => n.id == id).firstOrNull;
+      final rect = note == null ? null : noteWorldRect(note);
+      if (rect == null) return;
+      target = rect.toUiRect();
+    } else {
+      final page = _layout.pages[hit.pageIndex];
+      final origin = page.pdfWorldRect;
+      target = hit.lines.first.toUiRect().shift(ui.Offset(origin.x, origin.y));
+    }
+    // Keep the horizontal reading position when the hit already fits.
+    var x = _pan.dx;
+    if (target.left * _zoom + x < 8 ||
+        target.right * _zoom + x > size.width - 8) {
+      x = size.width / 2 - target.center.dx * _zoom;
+    }
+    final y = math.min(
+      target.center.dy * _zoom,
+      target.top * _zoom + size.height * .25,
+    );
+    _pan = ui.Offset(x, size.height * .35 - y);
+    _clearHighResTile();
+    notifyListeners();
+    ensureVisiblePagesRendered(size);
+    _scheduleHighResLod(size);
   }
 
   // ---- Tools & Custom Canvas Size Config ----
 
   void setTool(CanvasTool t) {
     if (item.isStandaloneNote && t == CanvasTool.textSelect) return;
+    if (_selectedNoteId != null) _endNoteSelection();
     _tool = t;
     if (t != CanvasTool.textSelect) _resetTextSelection();
     if (t != CanvasTool.eraser) {
@@ -1242,7 +1677,7 @@ class CanvasViewModel extends ChangeNotifier {
     final current = currentVisiblePage(_lastViewportSize);
     final oldOrigin = _layout.pages.elementAtOrNull(current)?.pdfWorldRect;
     _canvas = _canvas.copyWith(sheetConfig: cfg);
-    _recomputeLayout();
+    _recomputeLayout(page: current);
     if (oldOrigin != null) {
       final newOrigin = _layout.pages[current].pdfWorldRect;
       _pan += ui.Offset(
@@ -1329,16 +1764,18 @@ class CanvasViewModel extends ChangeNotifier {
 
   // ---- Deterministic World-Space Geometry & Hit-Testing ----
 
-  double noteHeightPt(NoteBlockModel note) {
+  double _contentHeightPt(NoteBlockModel note) {
     final render = _noteRenders[note.id];
     final bmp = displayImageForNote(note.id);
-    final bodyH = (bmp != null && bmp.width > 0 && bmp.height > 0)
+    if (note.content.isEmpty) return 44;
+    final bodyH = bmp != null && bmp.width > 1 && bmp.height > 0
         ? note.anchor.widthPt * (bmp.height / bmp.width)
-        : (render != null && render.heightPt > 0)
-        ? render.heightPt
-        : 76.0;
-    return noteHeaderHeightPt + bodyH + noteBodyPadPt * 2;
+        : render?.heightPt ?? 44.0;
+    return math.max(36, noteHeaderHeightPt + bodyH + noteBodyPadPt * 2);
   }
+
+  double noteHeightPt(NoteBlockModel note) =>
+      math.max(note.anchor.minHeightPt, _contentHeightPt(note));
 
   RectPt? noteWorldRect(NoteBlockModel note) {
     final origin = _layout.pageLocalToWorld(
@@ -1361,50 +1798,12 @@ class CanvasViewModel extends ChangeNotifier {
     return RectPt(x: origin.dx, y: origin.dy, w: img.widthPt, h: img.heightPt);
   }
 
-  ({NoteBlockModel note, NoteHitPart part})? hitTestNotes(
-    double wx,
-    double wy,
-  ) {
-    final handleTol = (11.0 / _zoom).clamp(4.0, 26.0);
-    final badgeHitR = (11.0 / _zoom).clamp(5.0, 24.0);
-    final badgeHitR2 = badgeHitR * badgeHitR * 1.35;
-    final editOffset = (22.0 / _zoom).clamp(12.0, 42.0);
-
-    for (var i = _canvas.notes.length - 1; i >= 0; i--) {
-      final n = _canvas.notes[i];
-      if (!_onSheet(n.anchor.pageIndex, wx, wy)) continue;
-      final r = noteWorldRect(n);
-      if (r == null) continue;
-      final isSelected = _selectedNoteId == n.id || _editingNoteId == n.id;
-
-      if (isSelected) {
-        // Delete [x] badge centered at top-right corner (r.maxX, r.y)
-        final dxDel = wx - r.maxX;
-        final dyDel = wy - r.y;
-        if (dxDel * dxDel + dyDel * dyDel <= badgeHitR2) {
-          return (note: n, part: NoteHitPart.deleteButton);
-        }
-        // Edit [✎] badge centered to the left of [x] on top edge
-        final dxEdit = wx - (r.maxX - editOffset);
-        final dyEdit = wy - r.y;
-        if (dxEdit * dxEdit + dyEdit * dyEdit <= badgeHitR2) {
-          return (note: n, part: NoteHitPart.editButton);
-        }
-        // Right-edge width resize handle
-        final resizeRect = RectPt(
-          x: r.maxX - handleTol * 0.5,
-          y: r.y + badgeHitR * 0.8,
-          w: handleTol * 1.4,
-          h: math.max(12.0, r.h - badgeHitR * 0.8),
-        );
-        if (_rectContains(resizeRect, wx, wy)) {
-          return (note: n, part: NoteHitPart.resizeRight);
-        }
-      }
-
-      if (_rectContains(r, wx, wy)) {
-        return (note: n, part: NoteHitPart.body);
-      }
+  // The selected outline and handles are widgets, in screen coordinates.
+  NoteBlockModel? hitTestNotes(double wx, double wy) {
+    for (final note in _canvas.notes.reversed) {
+      if (!_onSheet(note.pageIndex, wx, wy)) continue;
+      final r = noteWorldRect(note);
+      if (r != null && _rectContains(r, wx, wy)) return note;
     }
     return null;
   }
@@ -1473,8 +1872,7 @@ class CanvasViewModel extends ChangeNotifier {
       x >= r.x && x <= r.maxX && y >= r.y && y <= r.maxY;
 
   bool _onSheet(int page, double x, double y) =>
-      page >= 0 &&
-      page < _layout.pages.length &&
+      _layout.displays(page) &&
       (_layout.isInfinite ||
           _rectContains(_layout.pages[page].sheetWorldRect, x, y));
 
@@ -1707,7 +2105,9 @@ class CanvasViewModel extends ChangeNotifier {
       _noteDebounce?.cancel();
       _pendingTextId = null;
     }
+    final oldNotes = _canvas.notes;
     _canvas = edit.applyTo(_canvas);
+    if (item.isStandaloneNote && oldNotes != _canvas.notes) _refreshSearch();
     notifyListeners();
     await Future.wait<void>([
       for (final e in deleted) _repo.deleteElement(item.id, e),
@@ -2028,7 +2428,7 @@ class CanvasViewModel extends ChangeNotifier {
 
     for (final s in _canvas.strokes) {
       if (!_selectedStrokeIds.contains(s.id)) continue;
-      if (s.pageIndex < 0 || s.pageIndex >= _layout.pages.length) continue;
+      if (!_layout.displays(s.pageIndex)) continue;
       final origin = _layout.pages[s.pageIndex].pdfWorldRect;
       minX = math.min(minX, origin.x + s.bbox.x);
       minY = math.min(minY, origin.y + s.bbox.y);
@@ -2097,7 +2497,7 @@ class CanvasViewModel extends ChangeNotifier {
       final polyBounds = ui.Rect.fromLTRB(minX, minY, maxX, maxY);
       if (polyBounds.width > 3.0 / _zoom || polyBounds.height > 3.0 / _zoom) {
         for (final s in _canvas.strokes) {
-          if (s.pageIndex < 0 || s.pageIndex >= _layout.pages.length) continue;
+          if (!_layout.displays(s.pageIndex)) continue;
           final origin = _layout.pages[s.pageIndex].pdfWorldRect;
           final strokeRect = ui.Rect.fromLTWH(
             origin.x + s.bbox.x,
@@ -2349,6 +2749,43 @@ class CanvasViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool selectWordAtScreen(ui.Offset screenPos) {
+    final world = screenToWorld(screenPos);
+    final point = _layout.worldToPageLocal(world.dx, world.dy);
+    if (point == null) return false;
+    final source = _layout.pages[point.pageIndex].pdfIndex;
+    final raw = _pdfPageTexts[source];
+    if (source == null || raw == null) return false;
+    final index = _nearestCharIndex(
+      point.pageIndex,
+      point.localX,
+      point.localY,
+    );
+    if (index == null) return false;
+
+    // A drag may extend into a page margin, but a double click must land
+    // on a glyph, not just somewhere near a paragraph.
+    final glyph = raw.charRects[index];
+    final height = _pageMetrics[source].heightPt;
+    final rect = ui.Rect.fromLTRB(
+      glyph.left,
+      height - glyph.top,
+      glyph.right,
+      height - glyph.bottom,
+    );
+    if (!rect
+        .inflate(2 / _zoom)
+        .contains(ui.Offset(point.localX, point.localY))) {
+      return false;
+    }
+    final word = pdfWordAt(raw.fullText, index);
+    if (word == null || word.isCollapsed) return false;
+    _resetTextSelection();
+    _selectedNoteId = _editingNoteId = _selectedImageId = null;
+    _updateTextSelectionRange(point.pageIndex, word.start, word.end - 1);
+    return true;
+  }
+
   void beginTextSelection(ui.Offset screenPos) {
     _resetTextSelection();
     _selectedNoteId = _editingNoteId = _selectedImageId = null;
@@ -2439,66 +2876,7 @@ class CanvasViewModel extends ChangeNotifier {
     final end = math.max(a, b).clamp(0, raw.fullText.length - 1);
     final pageH = _pageMetrics[source].heightPt;
 
-    final lineRects = <RectPt>[];
-    ui.Rect? current;
-    void finishLine() {
-      final line = current;
-      if (line == null) return;
-      final padding = line.height * .18;
-      lineRects.add(
-        RectPt.fromMinMax(
-          line.left - .5,
-          line.top - padding,
-          line.right + .5,
-          line.bottom + padding,
-        ),
-      );
-      current = null;
-    }
-
-    for (var i = start; i <= end && i < raw.charRects.length; i++) {
-      final code = raw.fullText.codeUnitAt(i);
-      if (code == 10 || code == 13) finishLine();
-      // PDFium can report spaces as slivers only .01 pt high. Keep them
-      // in the text but infer the painted gap from neighboring glyphs.
-      if (code <= 32 || code == 0xA0 || code == 0x3000) continue;
-      final cr = raw.charRects[i];
-      if (cr.isEmpty || cr.top - cr.bottom < .1) continue;
-      final glyph = ui.Rect.fromLTRB(
-        cr.left,
-        pageH - cr.top,
-        cr.right,
-        pageH - cr.bottom,
-      );
-      final row = current;
-      if (row != null) {
-        final height = math.max(row.height, glyph.height);
-        final sameLine =
-            glyph.top < row.bottom + height * .1 &&
-            glyph.bottom > row.top - height * .1 &&
-            glyph.left - row.right < height * 2 &&
-            row.left - glyph.right < height * 2;
-        if (!sameLine) finishLine();
-      }
-      current = current?.expandToInclude(glyph) ?? glyph;
-    }
-    finishLine();
-
-    // PDFium returns tight glyph boxes. Share the small gap between
-    // consecutive lines so wrapped highlights have one continuous contour.
-    for (var i = 1; i < lineRects.length; i++) {
-      final prev = lineRects[i - 1];
-      final line = lineRects[i];
-      final gap = line.y - prev.maxY;
-      if (gap.abs() > math.min(prev.h, line.h) * .5 ||
-          prev.x >= line.maxX ||
-          line.x >= prev.maxX) {
-        continue;
-      }
-      final mid = (line.y + prev.maxY) / 2;
-      lineRects[i - 1] = RectPt.fromMinMax(prev.x, prev.y, prev.maxX, mid);
-      lineRects[i] = RectPt.fromMinMax(line.x, mid, line.maxX, line.maxY);
-    }
+    final lineRects = pdfTextRects(raw, pageH, start, end + 1);
 
     final text = raw.fullText.substring(start, end + 1).trim();
     _selectionDraft = TextSelectionDraft(
@@ -2614,10 +2992,6 @@ class CanvasViewModel extends ChangeNotifier {
     if (mapped == null) return;
 
     final fmt = format ?? _preferredNoteFormat;
-    final defaultContent = fmt == NoteFormat.typst
-        ? '= 公式推导\n\$ integral_0^oo e^(-x^2) dif x = sqrt(pi) / 2 \$'
-        : '### 批注笔记\n- 关键观察：\$\nabla_\\theta \\mathcal{L}(\\theta) = 0\$';
-
     final note = NoteBlockModel(
       id: 'nt_${DateTime.now().microsecondsSinceEpoch}',
       format: fmt,
@@ -2628,13 +3002,12 @@ class CanvasViewModel extends ChangeNotifier {
         widthPt: 340.0,
         showConnector: false,
       ),
-      content: _layout.pages[mapped.pageIndex].hasPdf ? defaultContent : '',
+      content: '',
       style: const NoteStyle(),
       createdAt: DateTime.now().millisecondsSinceEpoch,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
 
-    _tool = CanvasTool.panSelect;
     await _insertNote(note);
   }
 
@@ -2664,6 +3037,8 @@ class CanvasViewModel extends ChangeNotifier {
     HighlightModel? highlight,
   }) async {
     _resetTextSelection();
+    _endNoteSelection();
+    _tool = CanvasTool.panSelect;
     _selectedNoteId = _editingNoteId = note.id;
     _selectedImageId = null;
     await _commitEdit(
@@ -2672,27 +3047,27 @@ class CanvasViewModel extends ChangeNotifier {
     );
   }
 
+  void _endNoteSelection() {
+    if (_editingNoteId != null) {
+      _history.endTyping();
+      unawaited(_flushNoteEdits());
+    }
+    _selectedNoteId = _editingNoteId = null;
+  }
+
   void selectNote(String? noteId, {bool openEditor = false}) {
-    if (_editingNoteId != noteId) _history.endTyping();
-    _selectedNoteId = noteId;
+    if (_editingNoteId != noteId || !openEditor) _endNoteSelection();
     if (noteId != null) {
       _resetTextSelection();
+      _tool = CanvasTool.panSelect;
       _selectedImageId = null;
-    }
-    if (openEditor) {
-      _editingNoteId = noteId;
-    } else if (noteId == null) {
-      _editingNoteId = null;
+      _selectedNoteId = noteId;
+      if (openEditor) _editingNoteId = noteId;
     }
     notifyListeners();
   }
 
-  void closeNoteEditor() {
-    _history.endTyping();
-    unawaited(_flushNoteEdits());
-    _editingNoteId = null;
-    notifyListeners();
-  }
+  void closeNoteEditor() => selectNote(null);
 
   void updateEditingNoteContent(String noteId, String newContent) {
     final list = List<NoteBlockModel>.from(_canvas.notes);
@@ -2710,6 +3085,7 @@ class CanvasViewModel extends ChangeNotifier {
     list[idx] = updated;
     _canvas = _canvas.copyWith(notes: list);
     _pendingTextId = noteId;
+    if (item.isStandaloneNote) _refreshSearch();
     notifyListeners();
     _noteDebounce?.cancel();
     _noteDebounce = Timer(const Duration(milliseconds: 130), _flushNoteEdits);
@@ -2770,19 +3146,62 @@ class CanvasViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  void resizeNoteWidthLocally(String noteId, double worldDx) {
+  void resizeNoteWidthLocally(String noteId, double worldDx) =>
+      resizeNoteLocally(noteId, Alignment.centerRight, ui.Offset(worldDx, 0));
+
+  /// Keep the opposite edge fixed. Only a vertical drag reserves extra height,
+  /// so changing the width of an auto-sized note still lets its text reflow.
+  void resizeNoteLocally(
+    String noteId,
+    Alignment handle,
+    ui.Offset delta, {
+    double? frameHeightPt,
+  }) {
     final list = List<NoteBlockModel>.from(_canvas.notes);
     final idx = list.indexWhere((n) => n.id == noteId);
     if (idx < 0) return;
     final old = list[idx];
+    final initialHeight = _noteBeforeDrag == null ? frameHeightPt : null;
     _noteBeforeDrag ??= old;
-    final bounds = _layout.localBounds(old.anchor.pageIndex);
-    final maxWidth = bounds == null
-        ? 1200.0
-        : (bounds.right - old.anchor.xPt).clamp(140.0, 1200.0);
-    final nextW = (old.anchor.widthPt + worldDx).clamp(140.0, maxWidth);
+    final a = old.anchor;
+    final bounds = _layout.localBounds(a.pageIndex);
+    var x = a.xPt, y = a.yPt, width = a.widthPt, minHeight = a.minHeightPt;
+    if (handle.x != 0) {
+      final limit = bounds == null
+          ? 1200.0
+          : handle.x < 0
+          ? x + width - bounds.left
+          : bounds.right - x;
+      width = (width + delta.dx * handle.x).clamp(
+        140.0,
+        limit.clamp(140.0, 1200.0),
+      );
+      if (handle.x < 0) x += a.widthPt - width;
+    }
+    if (handle.y != 0) {
+      final height = initialHeight ?? noteHeightPt(old);
+      final limit = bounds == null
+          ? double.infinity
+          : handle.y < 0
+          ? y + height - bounds.top
+          : bounds.bottom - y;
+      final content = _contentHeightPt(old);
+      minHeight = (height + delta.dy * handle.y).clamp(
+        content,
+        math.max(content, limit),
+      );
+      if (handle.y < 0) y += height - minHeight;
+      if (minHeight <= content) minHeight = 0;
+    }
     list[idx] = _fitNote(
-      old.copyWith(anchor: old.anchor.copyWith(widthPt: nextW)),
+      old.copyWith(
+        anchor: a.copyWith(
+          xPt: x,
+          yPt: y,
+          widthPt: width,
+          minHeightPt: minHeight,
+        ),
+      ),
     );
     _canvas = _canvas.copyWith(notes: list);
     notifyListeners();
@@ -2792,11 +3211,11 @@ class CanvasViewModel extends ChangeNotifier {
     final note = _canvas.notes.where((n) => n.id == noteId).firstOrNull;
     final old = _noteBeforeDrag;
     _noteBeforeDrag = null;
-    if (note == null) return;
-    if (old?.id == note.id &&
-        (old!.anchor.xPt != note.anchor.xPt ||
-            old.anchor.yPt != note.anchor.yPt ||
-            old.anchor.widthPt != note.anchor.widthPt)) {
+    if (note == null || old == null || old.id != noteId) return;
+    if (old.anchor.minHeightPt != note.anchor.minHeightPt ||
+        old.anchor.xPt != note.anchor.xPt ||
+        old.anchor.yPt != note.anchor.yPt ||
+        old.anchor.widthPt != note.anchor.widthPt) {
       _history.record(
         CanvasEdit(
           before: [note.copyWith(anchor: old.anchor)],
@@ -2806,7 +3225,7 @@ class CanvasViewModel extends ChangeNotifier {
       notifyListeners();
     }
     await _repo.updateNoteAnchor(item.id, note.id, note.anchor);
-    if (rerender) {
+    if (rerender || old.anchor.widthPt != note.anchor.widthPt) {
       await renderNote(note, fitAfterEdit: true);
     }
   }
@@ -2820,6 +3239,27 @@ class CanvasViewModel extends ChangeNotifier {
         before: [note, ...linked],
         after: [for (final h in linked) h.copyWith(clearLink: true)],
       ),
+    );
+  }
+
+  /// A tightly cropped, transparent fragment for the editable text run.
+  /// The caller owns this image independently of the whole-note cache.
+  Future<TypstRenderResult> renderNoteFragment(
+    NoteFormat format,
+    String source, {
+    double? widthPt,
+  }) {
+    final width = widthPt == null ? 'width: auto, ' : '';
+    return _repo.renderNoteBlock(
+      format: format,
+      source: source,
+      // A single inline run may extend above the cap height and below the
+      // baseline. Measure its ink bounds before rasterizing the auto page.
+      preamble:
+          '${_canvas.preamble}\n#set page(${width}margin: 1pt)\n'
+          '#set text(top-edge: "bounds", bottom-edge: "bounds")',
+      widthPt: widthPt == null ? 340 : widthPt - 16,
+      dpiScale: 3,
     );
   }
 
@@ -2846,7 +3286,13 @@ class CanvasViewModel extends ChangeNotifier {
         dpiScale: dpi,
         darkMode: false,
       );
-      if (_disposed || _noteRenderSeq[note.id] != seq) {
+      final live = _canvas.notes.where((n) => n.id == note.id).firstOrNull;
+      if (_disposed ||
+          _noteRenderSeq[note.id] != seq ||
+          live == null ||
+          live.content != note.content ||
+          live.format != note.format ||
+          live.anchor.widthPt != note.anchor.widthPt) {
         res.image?.dispose();
         return;
       }
@@ -3100,13 +3546,15 @@ class CanvasViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    outlineProgress.dispose();
+    _searchDebounce?.cancel();
+    translator.removeListener(notifyListeners);
     _inkRepaint.dispose();
     unawaited(_flushNoteEdits());
     _lodDebounce?.cancel();
-    for (final img in _pdfBaseImages.values) {
-      img.dispose();
-    }
-    _pdfBaseImages.clear();
+    _tileRequest?.cancel();
+    _pdfPages.dispose();
+    _viewportRepaint.dispose();
     _clearHighResTile();
     for (final img in _decodedImages.values) {
       img.dispose();
@@ -3124,6 +3572,9 @@ class CanvasViewModel extends ChangeNotifier {
       }
     }
     _pdfDoc?.dispose();
+    for (final doc in _attachments.values) {
+      doc.dispose();
+    }
     super.dispose();
   }
 }

@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 pub struct PdfInspectResult {
     pub title: Option<String>,
     pub authors: Vec<Author>,
+    pub year: Option<i32>,
     pub detected_doi: Option<String>,
     pub detected_arxiv_id: Option<String>,
     pub pages: Vec<PageMetrics>,
@@ -39,7 +40,11 @@ pub fn inspect_pdf_bytes(bytes: &[u8]) -> Result<PdfInspectResult> {
             if let Ok(t) = info_dict.get(b"Title") {
                 if let Some(s) = decode_pdf_string(t) {
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("untitled") {
+                    if !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("untitled")
+                        && !trimmed.to_lowercase().ends_with(".pdf")
+                        && crate::online::arxiv_id(trimmed).is_none()
+                    {
                         res.title = Some(trimmed.to_string());
                     }
                 }
@@ -50,6 +55,15 @@ pub fn inspect_pdf_bytes(bytes: &[u8]) -> Result<PdfInspectResult> {
                 }
             }
         }
+    }
+    if let Ok(catalog) = doc.catalog()
+        && let Ok(metadata) = catalog.get(b"Metadata")
+        && let Ok((_, object)) = doc.dereference(metadata)
+        && let Ok(stream) = object.as_stream()
+        && let Ok(data) = stream.get_plain_content()
+        && let Ok(xml) = std::str::from_utf8(&data)
+    {
+        read_xmp(xml, &mut res);
     }
 
     // 2. Page dimensions (MediaBox / CropBox)
@@ -62,30 +76,167 @@ pub fn inspect_pdf_bytes(bytes: &[u8]) -> Result<PdfInspectResult> {
             height_pt: h,
         });
 
-        // Extract text for first 5 pages (fast DOI/arXiv & search preview)
+        // Keep the first font runs separate for the title and byline. Skip
+        // unsupported fonts instead of discarding the entire page of text.
         if idx < 5 {
-            if let Ok(text) = doc.extract_text(&[page_num]) {
-                if res.detected_doi.is_none() {
-                    if let Some(cap) = doi_regex().captures(&text) {
-                        let cleaned = cap[1]
-                            .trim_end_matches(['.', ',', ';', ')', ']', '}'])
-                            .to_string();
-                        res.detected_doi = Some(cleaned);
-                    }
-                }
-                if res.detected_arxiv_id.is_none() {
-                    if let Some(cap) = arxiv_regex().captures(&text) {
-                        res.detected_arxiv_id = Some(cap[1].to_string());
-                    }
-                }
-                if !text.trim().is_empty() {
-                    res.extracted_page_texts.push((idx as u32, text));
-                }
+            let chunks: Vec<_> = doc
+                .extract_text_chunks(&[page_num])
+                .into_iter()
+                .flatten()
+                .collect();
+            let text = chunks.concat();
+            if idx == 0 {
+                read_front_matter(&chunks, &text, &mut res);
+            }
+            if !text.trim().is_empty() {
+                res.extracted_page_texts.push((idx as u32, text));
             }
         }
     }
 
     Ok(res)
+}
+
+fn read_xmp(xml: &str, res: &mut PdfInspectResult) {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return;
+    };
+    for node in doc.descendants().filter(|node| node.is_element()) {
+        match node.tag_name().name() {
+            "title" if res.title.is_none() => {
+                res.title = node
+                    .descendants()
+                    .filter_map(|n| n.is_text().then(|| n.text()).flatten())
+                    .map(str::trim)
+                    .find(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("untitled")
+                            && !s.to_ascii_lowercase().ends_with(".pdf")
+                            && crate::online::arxiv_id(s).is_none()
+                    })
+                    .map(str::to_owned);
+            }
+            "creator" if res.authors.is_empty() => {
+                for name in node
+                    .descendants()
+                    .filter(|n| n.tag_name().name() == "li")
+                    .filter_map(|n| n.text())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some((family, given)) = name.split_once(',')
+                        && !given.contains(',')
+                    {
+                        res.authors.push(Author {
+                            family: family.trim().into(),
+                            given: given.trim().into(),
+                        });
+                    } else {
+                        res.authors.extend(split_authors(name));
+                    }
+                }
+            }
+            "doi" | "DOI" | "identifier" if res.detected_doi.is_none() => {
+                res.detected_doi = node
+                    .text()
+                    .and_then(|s| doi_regex().find(s))
+                    .map(|m| m.as_str().to_owned());
+            }
+            "publicationDate" => {
+                res.year = node
+                    .text()
+                    .and_then(|s| s.get(..4))
+                    .and_then(|y| y.parse().ok())
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_front_matter(chunks: &[String], text: &str, res: &mut PdfInspectResult) {
+    let lower = text.to_ascii_lowercase();
+    let front = lower.split("references").next().unwrap_or_default();
+    if let Some(cap) = arxiv_regex().captures(front) {
+        res.detected_arxiv_id = Some(cap[1].to_string());
+        let rest = &front[cap.get(0).unwrap().end()..];
+        res.year = res.year.or_else(|| {
+            rest.chars()
+                .take(60)
+                .collect::<String>()
+                .split_whitespace()
+                .find_map(|w| w.parse::<i32>().ok().filter(|y| (1991..=2100).contains(y)))
+        });
+    }
+    if res.detected_doi.is_none()
+        && let Some(cap) = doi_regex().captures(&text[..front.len()])
+    {
+        res.detected_doi = Some(
+            cap[1]
+                .trim_end_matches(['.', ',', ';', ')', ']', '}'])
+                .to_string(),
+        );
+    }
+    if res.title.is_some() && !res.authors.is_empty() {
+        return;
+    }
+    // Several publishers leave the PDF Info dictionary empty. Only trust a
+    // title/byline pair close to an abstract, with a plausible list of names.
+    let lines: Vec<_> = chunks
+        .iter()
+        .flat_map(|s| s.lines())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.chars().all(|c| c.is_ascii_digit())
+                && !s.to_ascii_lowercase().starts_with("arxiv:")
+        })
+        .take(10)
+        .collect();
+    let Some(end) = lines
+        .iter()
+        .position(|s| s.to_ascii_lowercase().starts_with("abstract"))
+    else {
+        return;
+    };
+    for n in 1..end.min(4) {
+        let byline = lines[n];
+        if byline.len() > 600 || byline.contains(['@', ':', '(', '/']) {
+            continue;
+        }
+        let names = byline
+            .replace(", and ", ", ")
+            .replace(" and ", ", ")
+            .replace(';', ",");
+        let names: Vec<_> = names.split(',').map(str::trim).collect();
+        if !names.iter().all(|name| {
+            let words: Vec<_> = name.split_whitespace().collect();
+            (2..=5).contains(&words.len())
+                && words.iter().all(|word| {
+                    word.starts_with(char::is_uppercase)
+                        && word
+                            .chars()
+                            .all(|c| c.is_alphabetic() || ".-’'".contains(c))
+                })
+        }) {
+            continue;
+        }
+        if names.len() == 1 && n + 1 != end {
+            continue;
+        }
+        let title = lines[..n]
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !(10..=450).contains(&title.len()) || title.contains('@') {
+            continue;
+        }
+        res.title.get_or_insert(title);
+        if res.authors.is_empty() {
+            res.authors = split_authors(&names.join(";"));
+        }
+        break;
+    }
 }
 
 fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Result<&'a lopdf::Dictionary> {
@@ -148,10 +299,7 @@ fn extract_page_size(doc: &Document, page_id: lopdf::ObjectId) -> Option<(f32, f
                 }
             }
         }
-        current_id = dict
-            .get(b"Parent")
-            .ok()
-            .and_then(|o| o.as_reference().ok());
+        current_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
     }
     None
 }
@@ -205,4 +353,73 @@ pub fn split_authors(raw: &str) -> Vec<Author> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_dublin_core_and_publisher_xmp() {
+        let mut found = PdfInspectResult::default();
+        read_xmp(
+            r#"<rdf:RDF xmlns:rdf="urn:rdf" xmlns:dc="urn:dc" xmlns:prism="urn:prism">
+           <dc:title><rdf:Alt><rdf:li>A &amp; B</rdf:li></rdf:Alt></dc:title>
+           <dc:creator><rdf:Seq><rdf:li>Doe, Jane</rdf:li><rdf:li>Li Ming</rdf:li></rdf:Seq></dc:creator>
+           <prism:doi>10.1000/test</prism:doi><prism:publicationDate>2019-01-01</prism:publicationDate>
+        </rdf:RDF>"#,
+            &mut found,
+        );
+        assert_eq!(found.title.as_deref(), Some("A & B"));
+        assert_eq!(found.authors.len(), 2);
+        assert_eq!(found.authors[0].display_name(), "Jane Doe");
+        assert_eq!(found.detected_doi.as_deref(), Some("10.1000/test"));
+        assert_eq!(found.year, Some(2019));
+    }
+
+    #[test]
+    fn reads_title_and_byline_from_font_runs_without_info_dictionary() {
+        let chunks = [
+            "1 ",
+            "RAPTOR: Robust and Perception-aware Trajectory ",
+            "Replanning for Quadrotor Fast Flight ",
+            "Boyu Zhou, Jie Pan, Fei Gao, and Shaojie Shen ",
+            "Abstract ",
+            "First paragraph.",
+            "arXiv:2007.03465v1  [cs.RO]  6 Jul 2020\n",
+        ]
+        .map(String::from);
+        let mut found = PdfInspectResult::default();
+        read_front_matter(&chunks, &chunks.concat(), &mut found);
+        assert_eq!(
+            found.title.as_deref(),
+            Some(
+                "RAPTOR: Robust and Perception-aware Trajectory Replanning for Quadrotor Fast Flight"
+            )
+        );
+        assert_eq!(found.year, Some(2020));
+        assert_eq!(found.detected_arxiv_id.as_deref(), Some("2007.03465v1"));
+        assert_eq!(
+            found
+                .authors
+                .iter()
+                .map(Author::display_name)
+                .collect::<Vec<_>>(),
+            ["Boyu Zhou", "Jie Pan", "Fei Gao", "Shaojie Shen"]
+        );
+    }
+
+    #[test]
+    fn references_cannot_supply_the_paper_identifier() {
+        let chunks = [
+            "A short report",
+            "References",
+            "doi:10.1234/another arXiv:2501.00002",
+        ]
+        .map(String::from);
+        let mut found = PdfInspectResult::default();
+        read_front_matter(&chunks, &chunks.join("\n"), &mut found);
+        assert!(found.detected_doi.is_none() && found.detected_arxiv_id.is_none());
+        assert!(found.title.is_none() && found.authors.is_empty());
+    }
 }

@@ -47,8 +47,15 @@ class SyncViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshStatus() async {
+  Future<void> refreshStatus({bool polling = false}) async {
     try {
+      // Avoid disk I/O and rebuilding the reader's sync controls every 600 ms.
+      if (polling &&
+          isSyncing &&
+          !_status!.oauthStatus.isWaitingBrowser &&
+          _repo.isRunning) {
+        return;
+      }
       final st = await _repo.getStatus();
       if (_disposed) return;
       _applyStatus(st);
@@ -61,6 +68,8 @@ class SyncViewModel extends ChangeNotifier {
 
   void _applyStatus(SyncStatusModel next) {
     final prevWaiting = _wasOAuthWaiting;
+    // A saved report is already reflected in the vault at startup.
+    if (_status == null) _lastNotifiedFinishMs = next.lastReport?.finishedAtMs;
     _status = next;
     _uiError = null;
 
@@ -95,7 +104,7 @@ class SyncViewModel extends ChangeNotifier {
     if (needPoll && _pollTimer == null) {
       _pollTimer = Timer.periodic(const Duration(milliseconds: 600), (_) {
         if (!_disposed) {
-          unawaited(refreshStatus());
+          unawaited(refreshStatus(polling: true));
         }
       });
     } else if (!needPoll && _pollTimer != null) {

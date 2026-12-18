@@ -11,6 +11,7 @@ use crate::oauth::{
 use crate::transport::{RemoteEntry, SyncTransport};
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
+use paste_crdt::VersionVector;
 use paste_model::{ReadingStatus, now_ms};
 use paste_store::{BlobStore, PasteVault};
 use std::collections::{BTreeSet, HashSet};
@@ -64,13 +65,9 @@ pub fn run_sync_cycle(
         report.pulled_any_changes = true;
     }
 
-    // 4. Sync Immutable Blobs (`blobs/pdf/` & `blobs/img/`)
-    let (up, down) = sync_blobs(vault, transport, config.blob_cache_policy)?;
+    // 4. Upload immutable files before publishing canvas references to them.
+    let (up, remote_blobs) = upload_blobs(vault, transport)?;
     report.blobs_uploaded += up;
-    report.blobs_downloaded += down;
-    if down > 0 {
-        report.pulled_any_changes = true;
-    }
 
     // 5. Sync Per-Paper Spatial Canvases (`sync/canvases/<itemId>/`)
     let mut canvas_ids: BTreeSet<String> = vault.list_local_canvas_ids()?.into_iter().collect();
@@ -104,6 +101,12 @@ pub fn run_sync_cycle(
             report.pulled_any_changes = true;
         }
     }
+
+    // Resolve pinned PDFs after merging the canvases, so the first sync also
+    // downloads files newly inserted on another device.
+    let down = download_blobs(vault, transport, config.blob_cache_policy, remote_blobs)?;
+    report.blobs_downloaded += down;
+    report.pulled_any_changes |= down > 0;
 
     // 6. Optional Human-Readable Open Mirror (`exports/library.bib` & `exports/notes/...`)
     let should_write_exports = config.export_open_mirror
@@ -186,6 +189,16 @@ pub fn fetch_item_on_demand(
 
     // Download any spatial image blobs referenced inside this canvas
     if let Ok(canvas) = vault.get_canvas(item_id) {
+        for source in &canvas.pdf_sources {
+            let sha = &source.sha256;
+            if !vault.blobs().has_pdf(sha) {
+                if let Some(bytes) = transport.read_file(&format!("blobs/pdf/{sha}.pdf"))? {
+                    vault.blobs().put_pdf(&bytes)?;
+                    report.blobs_downloaded += 1;
+                    report.pulled_any_changes = true;
+                }
+            }
+        }
         for img in &canvas.images {
             if !vault.blobs().has_image(&img.img_sha256, &img.ext) {
                 let rel = format!("blobs/img/{}.{}", img.img_sha256, img.ext);
@@ -236,7 +249,9 @@ where
     // Step 1: Read last pushed VersionVector & sequence number
     let (pushed_vv, mut next_seq) = vault.with_index(|idx| idx.get_sync_doc_state(doc_key))?;
 
-    // Step 2: Export STRICTLY local delta BEFORE importing remote updates
+    // Step 2: Capture the local upload boundary before exporting. An edit made
+    // while the transport is busy must still be pending on the next cycle.
+    let before_export = current_vv()?;
     let local_delta = export_delta(&pushed_vv)?;
 
     // Fast path: if remote reported zero changes and we have no local delta, skip listing
@@ -326,11 +341,24 @@ where
         }
     }
 
-    // Step 5: Advance pushed VersionVector to merged local+remote state
+    // Step 5: Acknowledge remote peers' updates, but never advance this
+    // device's counter beyond the changes covered by this upload.
     if stats.ops_pushed > 0 || stats.ops_pulled > 0 || pushed_vv.is_empty() {
-        let merged_vv = current_vv()?;
-        if !merged_vv.is_empty() {
-            vault.with_index(|idx| idx.set_sync_doc_state(doc_key, &merged_vv, next_seq, now_ms()))?;
+        let synced_vv = if stats.ops_pulled > 0 {
+            let mut synced = VersionVector::decode(&before_export)?;
+            for (&peer, &end) in VersionVector::decode(&current_vv()?)?.iter() {
+                if peer != vault.device().peer_id {
+                    synced.insert(peer, end);
+                }
+            }
+            synced.encode()
+        } else {
+            before_export
+        };
+        if !synced_vv.is_empty() {
+            vault.with_index(|idx| {
+                idx.set_sync_doc_state(doc_key, &synced_vv, next_seq, now_ms())
+            })?;
         }
     }
 
@@ -368,13 +396,16 @@ fn parse_snap_epoch(name: &str) -> Option<u64> {
     epoch_part.parse::<u64>().ok()
 }
 
-fn sync_blobs(
+struct RemoteBlobs {
+    pdfs: HashSet<String>,
+    images: HashSet<String>,
+}
+
+fn upload_blobs(
     vault: &PasteVault,
     transport: &dyn SyncTransport,
-    policy: BlobCachePolicy,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, RemoteBlobs)> {
     let mut uploaded = 0usize;
-    let mut downloaded = 0usize;
 
     let remote_pdfs: HashSet<String> = transport
         .list_entries("blobs/pdf")?
@@ -407,9 +438,18 @@ fn sync_blobs(
         }
     }
 
-    // 2. Download missing remote blobs according to device cache policy
+    Ok((uploaded, RemoteBlobs { pdfs: remote_pdfs, images: remote_imgs }))
+}
+
+fn download_blobs(
+    vault: &PasteVault,
+    transport: &dyn SyncTransport,
+    policy: BlobCachePolicy,
+    remote: RemoteBlobs,
+) -> Result<usize> {
+    let mut downloaded = 0usize;
     if policy == BlobCachePolicy::OnDemand {
-        return Ok((uploaded, downloaded));
+        return Ok(0);
     }
 
     let pinned_pdf_shas: Option<HashSet<String>> = if policy == BlobCachePolicy::PinnedAndActive {
@@ -424,6 +464,9 @@ fn sync_blobs(
                     ReadingStatus::Reading | ReadingStatus::Reproducing
                 );
             if active {
+                if let Ok(canvas) = vault.get_canvas(&item.id) {
+                    set.extend(canvas.pdf_sources.into_iter().map(|src| src.sha256));
+                }
                 if let Some(sha) = item.pdf_sha256 {
                     set.insert(sha);
                 }
@@ -434,7 +477,7 @@ fn sync_blobs(
         None
     };
 
-    for pdf_name in &remote_pdfs {
+    for pdf_name in &remote.pdfs {
         let Some(sha) = pdf_name.strip_suffix(".pdf") else {
             continue;
         };
@@ -453,7 +496,7 @@ fn sync_blobs(
         }
     }
 
-    for img_name in &remote_imgs {
+    for img_name in &remote.images {
         let Some((sha, ext)) = img_name.rsplit_once('.') else {
             continue;
         };
@@ -467,7 +510,7 @@ fn sync_blobs(
         }
     }
 
-    Ok((uploaded, downloaded))
+    Ok(downloaded)
 }
 
 fn guess_blob_mime(kind: &str, name: &str) -> &'static str {
@@ -535,6 +578,10 @@ impl SyncCoordinator {
         }
     }
 
+    pub fn is_syncing(&self) -> bool {
+        self.is_syncing.load(Ordering::SeqCst)
+    }
+
     pub fn get_status(&self) -> Result<SyncStatusSnapshot> {
         let config = SyncConfig::load(self.vault.root())?;
         let auth = GoogleAuthTokens::load(self.vault.root()).ok().flatten();
@@ -547,7 +594,7 @@ impl SyncCoordinator {
         let rt = self.state.lock();
         Ok(SyncStatusSnapshot {
             config,
-            is_syncing: self.is_syncing.load(Ordering::SeqCst),
+            is_syncing: self.is_syncing(),
             gdrive_connected: auth.is_some(),
             gdrive_email: auth.and_then(|a| a.account_email),
             oauth_status: rt.oauth_state.clone(),
@@ -564,6 +611,7 @@ impl SyncCoordinator {
             self.vault.with_index(|idx| idx.reset_sync_state())?;
             let mut rt = self.state.lock();
             rt.last_error = None;
+            rt.last_report = None;
         }
         next.save(self.vault.root())?;
         self.get_status()
@@ -877,4 +925,65 @@ fn finalize_gdrive_connection(vault: &PasteVault, tokens: &GoogleAuthTokens) -> 
         vault.with_index(|idx| idx.reset_sync_state())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paste_model::{Item, new_id};
+
+    #[test]
+    fn removal_during_sync_is_uploaded_on_the_next_cycle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let remote = LocalDirTransport::new(dir.path().join("remote"))?;
+        let desktop = PasteVault::open(dir.path().join("desktop"))?;
+        let tablet = PasteVault::open(dir.path().join("tablet"))?;
+        let cfg = SyncConfig::default();
+        let folder = desktop.create_collection(None, "人形", "folder", "#64748B", 0)?;
+        let mut paper = Item::new(new_id(), "An Introduction".into());
+        paper.collection_ids.push(folder.id.clone());
+        desktop.upsert_item(paper.clone())?;
+        run_sync_cycle(&desktop, &remote, &cfg)?;
+        run_sync_cycle(&tablet, &remote, &cfg)?;
+        tablet.set_item_starred(&paper.id, true)?;
+        run_sync_cycle(&tablet, &remote, &cfg)?;
+
+        // A user edits the catalog while this device is fetching the star.
+        sync_crdt_doc(
+            &desktop,
+            &remote,
+            "catalog",
+            "sync/catalog",
+            30,
+            true,
+            |vv| {
+                let delta = desktop.export_catalog_delta_since(vv)?;
+                desktop.set_item_collection(&paper.id, &folder.id, false)?;
+                Ok(delta)
+            },
+            || desktop.export_catalog_snapshot(),
+            || Ok(desktop.catalog_vv_bytes()),
+            |bytes| desktop.import_catalog_bytes(bytes),
+        )?;
+        assert!(desktop.get_item(&paper.id)?.unwrap().starred);
+        drop(desktop);
+        let desktop = PasteVault::open(dir.path().join("desktop"))?;
+        assert_eq!(
+            run_sync_cycle(&desktop, &remote, &cfg)?.catalog_ops_pushed,
+            1
+        );
+        run_sync_cycle(&tablet, &remote, &cfg)?;
+        assert!(
+            tablet
+                .get_item(&paper.id)?
+                .unwrap()
+                .collection_ids
+                .is_empty()
+        );
+        assert_eq!(
+            run_sync_cycle(&desktop, &remote, &cfg)?.catalog_ops_pushed,
+            0
+        );
+        Ok(())
+    }
 }

@@ -367,6 +367,9 @@ pub struct SpatialAnchor {
     pub x_pt: f32,
     pub y_pt: f32,
     pub width_pt: f32,
+    /// User-sized transparent box. Absent on auto-height and older notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height_pt: Option<f32>,
     /// Optional target equation / figure rectangle on the PDF page.
     pub target_rect: Option<RectPt>,
     #[serde(default = "default_connector")]
@@ -445,6 +448,34 @@ pub enum PageAction {
     Delete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageBatchAction {
+    Copy,
+    Move,
+    Delete,
+    Restore,
+}
+
+/// An immutable PDF referenced by a range of virtual source indices. Only
+/// the primary attachment belongs to the literature record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfSource {
+    pub sha256: String,
+    pub start: u32,
+    pub count: u32,
+}
+
+/// Pages are addressed by stable IDs. A missing destination means append.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageBatch {
+    pub action: PageBatchAction,
+    pub page_ids: Vec<String>,
+    pub before: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasState {
@@ -452,6 +483,8 @@ pub struct CanvasState {
     pub sheet_config: SheetConfig,
     #[serde(default)]
     pub pages: Vec<CanvasPage>,
+    #[serde(default)]
+    pub pdf_sources: Vec<PdfSource>,
     pub preamble: String,
     pub strokes: Vec<Stroke>,
     pub highlights: Vec<Highlight>,

@@ -6,6 +6,9 @@ class SyncRepository {
 
   final PasteFfiService _ffi;
 
+  // Only an atomic read, without opening the config or waiting for SQLite.
+  bool get isRunning => _ffi.invoke('sync_is_running') as bool;
+
   Future<SyncStatusModel> getStatus() async {
     final raw = _ffi.invoke('sync_get_status') as Map<String, dynamic>;
     return SyncStatusModel.fromJson(raw);
@@ -39,9 +42,9 @@ class SyncRepository {
   }
 
   Future<SyncStatusModel> completeGoogleDriveCode(String code) async {
-    final raw =
-        _ffi.invoke('sync_complete_gdrive_code', {'code': code})
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('sync_complete_gdrive_code', {
+      'code': code,
+    }) as Map<String, dynamic>;
     return SyncStatusModel.fromJson(raw);
   }
 
@@ -61,9 +64,9 @@ class SyncRepository {
   }
 
   Future<SyncReportModel> fetchItemOnDemand(String itemId) async {
-    final raw =
-        _ffi.invoke('sync_fetch_item', {'itemId': itemId})
-            as Map<String, dynamic>;
+    final raw = await _ffi.invokeInBackground('sync_fetch_item', {
+      'itemId': itemId,
+    }) as Map<String, dynamic>;
     return SyncReportModel.fromJson(raw);
   }
 }

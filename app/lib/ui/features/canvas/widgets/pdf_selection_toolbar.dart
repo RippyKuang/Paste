@@ -4,11 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../domain/models/canvas_models.dart';
+import '../../../../domain/models/translation.dart';
 import '../../../core/theme.dart';
 import '../view_models/canvas_view_model.dart';
+import 'translation_card.dart';
 
-/// Anchor the actions to the end of the last visible line. A multi-column
-/// selection can have a bounding box that is mostly whitespace.
+/// Place actions by the last visible line, or next to the whole selection
+/// when the translation card is open.
 class PdfSelectionToolbar extends StatefulWidget {
   const PdfSelectionToolbar({
     super.key,
@@ -25,6 +27,7 @@ class PdfSelectionToolbar extends StatefulWidget {
 
 class _PdfSelectionToolbarState extends State<PdfSelectionToolbar> {
   final _menu = MenuController();
+  bool _collapsed = false;
   CanvasViewModel get vm => widget.vm;
   Size get viewportSize => widget.viewportSize;
   static const _purple = Color(0xFF725DAD);
@@ -58,10 +61,19 @@ class _PdfSelectionToolbarState extends State<PdfSelectionToolbar> {
         .toList();
     if (visible.isEmpty) return const SizedBox.shrink();
 
+    final translate =
+        viewportSize.height >= 112 &&
+        selection != null &&
+        selection.text.isNotEmpty &&
+        vm.translator.value != TranslationMode.disabled;
     const gap = 7.0;
     const height = 46.0;
     final width = math.min(
-      highlight == null ? 128.0 : 146.0,
+      highlight != null
+          ? 146.0
+          : translate && _collapsed
+          ? 168.0
+          : 128.0,
       math.max(0.0, viewportSize.width - 2 * gap),
     );
     final last = visible.last;
@@ -98,11 +110,70 @@ class _PdfSelectionToolbarState extends State<PdfSelectionToolbar> {
       endIndent: 4,
       color: PasteColors.border,
     );
+    final actions = SizedBox(
+      width: width,
+      height: height,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (highlight != null) ...[
+              _colorPicker(highlight.colorArgb),
+              divider,
+            ],
+            action(
+              hasNote ? '打开旁注' : '添加旁注',
+              Icons.sms_outlined,
+              vm.deriveFromSelectionInMargin,
+            ),
+            if (highlight == null) ...[
+              action(
+                '高亮',
+                Icons.border_color_outlined,
+                vm.commitSelectionHighlight,
+              ),
+              divider,
+              action('复制选中文本', Icons.copy_rounded, () {
+                Clipboard.setData(ClipboardData(text: selection!.text));
+                vm.clearTextSelection();
+              }),
+              if (translate && _collapsed)
+                action(
+                  '显示翻译',
+                  Icons.translate_rounded,
+                  () => setState(() => _collapsed = false),
+                ),
+            ] else ...[
+              divider,
+              action(
+                '删除高亮',
+                Icons.delete_outline_rounded,
+                () => vm.deleteHighlight(highlight.id),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+    if (translate && !_collapsed) {
+      return TranslationCard(
+        key: ValueKey((selection, vm.translator.value)),
+        translator: vm.translator,
+        text: selection.text,
+        page: Rect.fromPoints(
+          vm.worldToScreen(origin.x, origin.y),
+          vm.worldToScreen(origin.maxX, origin.maxY),
+        ),
+        bounds: visible.reduce((a, b) => a.expandToInclude(b)),
+        lastLine: last,
+        actions: actions,
+        onCollapse: () => setState(() => _collapsed = true),
+      );
+    }
     return Positioned(
       top: top,
       left: left.toDouble(),
-      width: width,
-      height: height,
       child: Material(
         color: PasteColors.surface,
         surfaceTintColor: Colors.transparent,
@@ -112,42 +183,7 @@ class _PdfSelectionToolbarState extends State<PdfSelectionToolbar> {
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Color(0xFFC9C7D0)),
         ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (highlight != null) ...[
-                _colorPicker(highlight.colorArgb),
-                divider,
-              ],
-              action(
-                hasNote ? '打开旁注' : '添加旁注',
-                Icons.sms_outlined,
-                vm.deriveFromSelectionInMargin,
-              ),
-              if (highlight == null) ...[
-                action(
-                  '高亮',
-                  Icons.border_color_outlined,
-                  vm.commitSelectionHighlight,
-                ),
-                divider,
-                action('复制选中文本', Icons.copy_rounded, () {
-                  Clipboard.setData(ClipboardData(text: selection!.text));
-                  vm.clearTextSelection();
-                }),
-              ] else ...[
-                divider,
-                action(
-                  '删除高亮',
-                  Icons.delete_outline_rounded,
-                  () => vm.deleteHighlight(highlight.id),
-                ),
-              ],
-            ],
-          ),
-        ),
+        child: actions,
       ),
     );
   }

@@ -3,21 +3,27 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../data/services/android_platform_service.dart';
 import '../../../../domain/models/canvas_models.dart';
+import '../../../../domain/models/pdf_text.dart';
 import '../../../core/responsive.dart';
 import '../../../core/theme.dart';
 import '../view_models/canvas_view_model.dart';
 import '../widgets/canvas_painters.dart';
+import '../widgets/canvas_search_bar.dart';
 import '../widgets/canvas_settings_dialog.dart';
 import '../widgets/canvas_toolbar.dart';
 import '../widgets/mobile_margin_notes_sheet.dart';
-import '../widgets/note_editor_panel.dart';
+import '../widgets/inline_note_editor.dart';
 import '../widgets/pdf_selection_toolbar.dart';
+import '../widgets/reader_scrollbar.dart';
+import '../widgets/reader_sidebar.dart';
 
 enum _ActiveDragKind {
   none,
@@ -26,7 +32,6 @@ enum _ActiveDragKind {
   moveImage,
   resizeImage,
   moveNote,
-  resizeNoteWidth,
   resizeSheetEdge,
   selectText,
   tapText,
@@ -35,6 +40,55 @@ enum _ActiveDragKind {
   eraseInk,
   drawLasso,
   moveLassoStrokes,
+}
+
+/// Each notch adds its own smooth step. A new notch never restarts the
+/// previous one, so their velocities add up during continuous scrolling.
+class _WheelAxis {
+  static const _durationUs = 180000;
+  final _steps = <({int start, double distance})>[];
+  double _direct = 0;
+
+  bool get isIdle => _steps.isEmpty && _direct == 0;
+
+  void clear() {
+    _steps.clear();
+    _direct = 0;
+  }
+
+  void add(double distance, int now, {required bool animate}) {
+    if (distance == 0) return;
+    // Reversing one axis must not interrupt the other.
+    if (_steps.isNotEmpty && _steps.last.distance * distance < 0) {
+      _steps.clear();
+    }
+    if (!animate) {
+      _direct += distance;
+      return;
+    }
+    if (_steps.isNotEmpty && _steps.last.start == now) {
+      distance += _steps.removeLast().distance;
+    }
+    _steps.add((start: now, distance: distance));
+  }
+
+  static double _progress(int age) {
+    if (age >= _durationUs) return 1;
+    final t = age / _durationUs;
+    return t * t * (3 - 2 * t);
+  }
+
+  double advance(int previous, int now) {
+    var delta = _direct;
+    _direct = 0;
+    for (final step in _steps) {
+      delta +=
+          step.distance *
+          (_progress(now - step.start) - _progress(previous - step.start));
+    }
+    _steps.removeWhere((step) => now - step.start >= _durationUs);
+    return delta;
+  }
 }
 
 /// Unified Spatial Canvas reader tab supporting Desktop, Android Tablet (Jetpack Ink
@@ -55,9 +109,23 @@ class SpatialCanvasScreen extends StatefulWidget {
   State<SpatialCanvasScreen> createState() => _SpatialCanvasScreenState();
 }
 
-class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
+class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
+    with SingleTickerProviderStateMixin {
+  late final Ticker _wheelTicker;
+  final _wheelX = _WheelAxis();
+  final _wheelY = _WheelAxis();
+  late int _wheelFrameUs;
+  int _previousWheelUs = 0;
+  Offset _wheelPan = Offset.zero;
+  double _wheelZoom = 1;
   final FocusNode _focusNode = FocusNode();
   final FocusNode _editorFocus = FocusNode();
+  final _searchFocus = FocusNode();
+  final _searchController = TextEditingController();
+  bool _searchOpen = false;
+  double _sidebarWidth = 270;
+  double _sidebarInset = 0;
+  bool _sidebarOverlay = false;
   final GlobalKey _viewportKey = GlobalKey();
   bool _spacePressed = false;
   bool _initialized = false;
@@ -81,9 +149,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   int _maxSimultaneousTouches = 0;
   double _multiTouchMovedDist = 0.0;
 
-  // Double-click detection on note cards (to open Typst/Markdown editor)
-  String? _lastClickedNoteId;
-  int _lastClickNoteMs = 0;
+  ({Duration time, Offset pos, PointerDeviceKind kind})? _lastTextTap;
 
   // Dynamic hover cursor feedback
   MouseCursor _hoverCursor = SystemMouseCursors.basic;
@@ -93,6 +159,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   @override
   void initState() {
     super.initState();
+    _wheelTicker = createTicker(_advanceWheel);
     vm.addListener(_onVmChanged);
     if (Platform.isAndroid) {
       AndroidPlatformService.instance.setNativeStrokeListener(
@@ -105,7 +172,9 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   @override
   void didUpdateWidget(covariant SpatialCanvasScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (Platform.isAndroid && oldWidget.isActiveTab != widget.isActiveTab) {
+    if (oldWidget.isActiveTab != widget.isActiveTab) {
+      _stopWheel();
+      if (widget.isActiveTab) _focusNode.requestFocus();
       _scheduleSyncStylusOverlay();
     }
   }
@@ -141,6 +210,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
             widget.isActiveTab &&
             vm.canUseNativeInk(box.size) &&
             !vm.isLoading &&
+            !_sidebarOverlay &&
             vm.editingNote == null &&
             _modalOpenCount == 0,
         canvasBoundsPx: origin & (box.size * dpr),
@@ -155,6 +225,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
   void _setMenuOpen(bool open) {
     if (!mounted) return;
+    if (open) _stopWheel();
     setState(() => _modalOpenCount += open ? 1 : -1);
     if (Platform.isAndroid && widget.isActiveTab) _syncAndroidStylusOverlay();
   }
@@ -193,6 +264,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
   @override
   void dispose() {
+    _wheelTicker.dispose();
     vm.removeListener(_onVmChanged);
     if (Platform.isAndroid) {
       AndroidPlatformService.instance.setNativeStrokeListener(vm.item.id, null);
@@ -202,19 +274,90 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         AndroidPlatformService.instance.configureStylusOverlay(enabled: false),
       );
     }
+    _searchController.dispose();
+    _searchFocus.dispose();
     _editorFocus.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
+  void _openSearch() {
+    if (vm.isLoading) return;
+    final selected = vm.selectionDraft?.text;
+    vm.clearTextSelection();
+    if (vm.editingNote != null) vm.closeNoteEditor();
+    if (selected != null) {
+      _searchController.text = normalizePdfText(selected);
+      vm.searchText(_searchController.text);
+    }
+    _searchController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _searchController.text.length,
+    );
+    setState(() {
+      _spacePressed = false;
+      _searchOpen = true;
+    });
+    _searchFocus.requestFocus();
+  }
+
+  void _closeSearch() {
+    setState(() => _searchOpen = false);
+    _searchController.clear();
+    vm.searchText('');
+    _focusNode.requestFocus();
+  }
+
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (!widget.isActiveTab) return KeyEventResult.ignored;
+    final ctrl =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final key = event.logicalKey;
+    if (event is KeyDownEvent && ctrl && key == LogicalKeyboardKey.keyF) {
+      _openSearch();
+      return KeyEventResult.handled;
+    }
+    // Let the outline's text field handle typing, deletion and shortcuts.
+    if (vm.sidebarOpen &&
+        FocusManager.instance.primaryFocus?.context
+                ?.findAncestorWidgetOfExactType<ReaderOutline>() !=
+            null &&
+        key != LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored;
+    }
     if (_editorFocus.hasFocus) {
       if (event is KeyDownEvent &&
           event.logicalKey == LogicalKeyboardKey.escape) {
         vm.closeNoteEditor();
+        _focusNode.requestFocus();
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
+    }
+
+    if (_searchOpen && event is KeyDownEvent) {
+      if (key == LogicalKeyboardKey.escape) {
+        _closeSearch();
+        return KeyEventResult.handled;
+      }
+      final enter =
+          key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.numpadEnter;
+      if (key == LogicalKeyboardKey.f3 ||
+          (enter &&
+              _searchFocus.hasFocus &&
+              _searchController.value.composing.isCollapsed)) {
+        vm.moveSearch(HardwareKeyboard.instance.isShiftPressed ? -1 : 1);
+        return KeyEventResult.handled;
+      }
+    }
+    if (_searchFocus.hasFocus) return KeyEventResult.ignored;
+    if (vm.sidebarOpen &&
+        event is KeyDownEvent &&
+        key == LogicalKeyboardKey.escape) {
+      vm.setSidebarOpen(false);
+      return KeyEventResult.handled;
     }
 
     if (event.logicalKey == LogicalKeyboardKey.space) {
@@ -223,9 +366,6 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     }
 
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    final ctrl =
-        HardwareKeyboard.instance.isControlPressed ||
-        HardwareKeyboard.instance.isMetaPressed;
 
     if (ctrl && event.logicalKey == LogicalKeyboardKey.keyZ) {
       if (HardwareKeyboard.instance.isShiftPressed) {
@@ -323,111 +463,199 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         child: SafeArea(
           child: ListenableBuilder(
             listenable: vm,
-            builder: (context, _) {
-              _scheduleSyncStylusOverlay();
-              final note = vm.editingNote;
-              final showPages =
-                  !vm.item.isStandaloneNote ||
-                  (!vm.isLoading &&
-                      (!vm.layout.isInfinite || vm.layout.pages.length > 1));
-              final separatePages = compact && note == null && showPages;
-              final page = vm.currentVisiblePage(_viewportSize);
-              final navigation = PageNavigation(
-                vm: vm,
-                page: page,
-                viewportSize: _viewportSize,
-                onNotes: () => _openMobileMarginSheet(page),
-                onMenuVisibility: _setMenuOpen,
-                onDelete: _confirmDeletePage,
-              );
-              return Column(
-                children: [
-                  CanvasToolbar(
-                    vm: vm,
-                    viewportSize: _viewportSize,
-                    navigation: compact || !showPages ? null : navigation,
-                    onBack: widget.onBackToLibrary,
-                    onMenuVisibility: _setMenuOpen,
-                    onInsertImage: _pickAndInsertImage,
-                    onCamera: Platform.isAndroid ? _captureCameraPhoto : null,
-                    onSettings: _showSettings,
-                    onExportPdf: _exportPdf,
-                    onPreamble: () => _withOverlayPaused(_showPreambleDialog),
-                  ),
-                  Expanded(
-                    child: Row(
-                      children: [
-                        Expanded(child: LayoutBuilder(builder: _buildViewport)),
-                        if (!compact && note != null)
-                          NoteEditorPanel(
-                            vm: vm,
-                            note: note,
-                            focusNode: _editorFocus,
+            builder: (context, _) => LayoutBuilder(
+              builder: (context, bounds) {
+                _scheduleSyncStylusOverlay();
+                // A landscape keyboard can leave room for only one row above the page.
+                final tightSearch = _searchOpen && bounds.maxHeight < 220;
+                final separatePages =
+                    compact && !tightSearch && bounds.maxHeight >= 220;
+                const navigationHeight = 48.0;
+                final readerHeight =
+                    bounds.maxHeight -
+                    (tightSearch ? 0 : CanvasToolbar.height) -
+                    (_searchOpen ? CanvasSearchBar.height : 0) -
+                    (separatePages ? navigationHeight : 0);
+                // Resolve the viewport once, before any child reads the camera.
+                final reader = _buildReader(
+                  context,
+                  bounds.maxWidth,
+                  readerHeight,
+                );
+                final page = vm.currentVisiblePage(_viewportSize);
+                final navigation = PageNavigation(
+                  vm: vm,
+                  page: page,
+                  viewportSize: _viewportSize,
+                  onNotes: () => _openMobileMarginSheet(page),
+                  onSearch: _openSearch,
+                  onMenuVisibility: _setMenuOpen,
+                  onDelete: _confirmDeletePage,
+                );
+                return Column(
+                  children: [
+                    if (!tightSearch)
+                      CanvasToolbar(
+                        vm: vm,
+                        viewportSize: _viewportSize,
+                        navigation: compact ? null : navigation,
+                        onBack: widget.onBackToLibrary,
+                        onSidebar: () {
+                          _stopWheel();
+                          vm.setSidebarOpen(!vm.sidebarOpen);
+                        },
+                        onMenuVisibility: _setMenuOpen,
+                        onInsertImage: _pickAndInsertImage,
+                        onCamera: Platform.isAndroid
+                            ? _captureCameraPhoto
+                            : null,
+                        onSettings: _showSettings,
+                        onExportPdf: _exportPdf,
+                        onPreamble: () =>
+                            _withOverlayPaused(_showPreambleDialog),
+                      ),
+                    if (_searchOpen)
+                      CanvasSearchBar(
+                        vm: vm,
+                        controller: _searchController,
+                        focusNode: _searchFocus,
+                        onClose: _closeSearch,
+                      ),
+                    Expanded(child: reader),
+                    if (separatePages)
+                      DecoratedBox(
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            top: BorderSide(color: PasteColors.border),
                           ),
-                      ],
-                    ),
-                  ),
-                  if (separatePages)
-                    DecoratedBox(
-                      decoration: const BoxDecoration(
-                        border: Border(
-                          top: BorderSide(color: PasteColors.border),
+                        ),
+                        child: SizedBox(
+                          height: navigationHeight,
+                          width: double.infinity,
+                          child: Center(child: navigation),
                         ),
                       ),
-                      child: SizedBox(
-                        height: 48,
-                        width: double.infinity,
-                        child: Center(child: navigation),
-                      ),
-                    ),
-                  if (compact && note != null)
-                    SizedBox(
-                      height: math.min(
-                        320.0,
-                        MediaQuery.sizeOf(context).height * 0.36,
-                      ),
-                      child: NoteEditorPanel(
-                        vm: vm,
-                        note: note,
-                        focusNode: _editorFocus,
-                        isBottomSheet: true,
-                      ),
-                    ),
-                ],
-              );
-            },
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),
     );
   }
 
-  // Only this box is drawable. Both Flutter and Jetpack Ink use its physical
-  // bounds, so the fixed toolbar and navigation never receive ink.
-  Widget _buildViewport(BuildContext context, BoxConstraints constraints) {
-    final resized = _viewportSize != constraints.biggest;
-    _viewportSize = constraints.biggest;
-    if (!_viewportSize.isEmpty && (!_initialized || resized)) {
-      final firstLayout = !_initialized;
+  Widget _buildReader(
+    BuildContext context,
+    double availableWidth,
+    double height,
+  ) {
+    final compact = availableWidth < PasteBreakpoints.compactMax;
+    final maxWidth = math.min(520.0, availableWidth * .5);
+    final width = compact
+        ? math.min(320.0, availableWidth * .88)
+        : _sidebarWidth.clamp(216.0, maxWidth);
+    final inset = vm.sidebarOpen && !compact ? width : 0.0;
+    final changed = _sidebarInset != inset;
+    _sidebarInset = inset;
+    _sidebarOverlay = compact && vm.sidebarOpen;
+    _updateViewport(context, Size(availableWidth - inset, height), changed);
+    return Stack(
+      children: [
+        Positioned.fill(left: inset, child: _buildViewport()),
+        if (_sidebarOverlay)
+          Positioned.fill(
+            child: GestureDetector(
+              onTap: () => vm.setSidebarOpen(false),
+              child: const ColoredBox(color: Color(0x330F172A)),
+            ),
+          ),
+        if (vm.sidebarOpen)
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: width,
+            child: ReaderSidebar(
+              vm: vm,
+              viewportSize: () => _viewportSize,
+              active: widget.isActiveTab,
+              onMenuVisibility: _setMenuOpen,
+              onResize: compact
+                  ? null
+                  : (delta) {
+                      _stopWheel();
+                      // Several pointer samples can arrive before the next layout.
+                      setState(() {
+                        final current = _sidebarWidth.clamp(216.0, maxWidth);
+                        _sidebarWidth = (current + delta).clamp(
+                          216.0,
+                          maxWidth,
+                        );
+                      });
+                    },
+              onNavigate: (page, top) {
+                _stopWheel();
+                vm.jumpToPage(page, _viewportSize, pdfTop: top);
+                if (compact) vm.setSidebarOpen(false);
+              },
+              onExport: (ids) => _exportPdf(selectedIds: ids),
+              pickPdfs: () async {
+                final files = await FilePicker.pickFiles(
+                  type: FileType.custom,
+                  allowedExtensions: ['pdf'],
+                );
+                return files.map((f) => f.path).whereType<String>().toList();
+              },
+              onDelete: _deleteSelectedPages,
+            ),
+          ),
+      ],
+    );
+  }
+
+  void _updateViewport(BuildContext context, Size size, bool sidebarChanged) {
+    if (size.isEmpty || (_initialized && _viewportSize == size)) return;
+    final previous = _viewportSize;
+    _viewportSize = size;
+    if (!_initialized) {
       _initialized = true;
       final dpr = MediaQuery.devicePixelRatioOf(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        if (firstLayout) {
-          vm.initialize(_viewportSize, dpr);
-        } else {
-          vm.ensureVisiblePagesRendered(_viewportSize);
-          // Refresh page and zoom controls after rotation or opening the editor.
-          setState(() {});
+        if (mounted) vm.initialize(_viewportSize, dpr);
+      });
+      return;
+    }
+    vm.resizeReader(previous, size, sidebarChanged: sidebarChanged);
+    if (_searchFocus.hasFocus && vm.search?.current != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && size == _viewportSize && _searchFocus.hasFocus) {
+          vm.moveSearch(0, viewportSize: size);
         }
       });
     }
+  }
+
+  // Only this box is drawable. Both Flutter and Jetpack Ink use its physical
+  // bounds, so the fixed toolbar and navigation never receive ink.
+  Widget _buildViewport() {
+    final canvas = _buildUnifiedCanvasViewport();
+    final showScrollbar =
+        widget.isActiveTab && !vm.isLoading && vm.layout.pages.isNotEmpty;
     return ColoredBox(
       key: _viewportKey,
       color: PasteColors.desk,
       child: IgnorePointer(
         ignoring: _modalOpenCount > 0,
-        child: _buildUnifiedCanvasViewport(),
+        child: showScrollbar
+            ? ReaderScrollbar(
+                vm: vm,
+                viewportSize: _viewportSize,
+                stopWheel: _stopWheel,
+                onPointerSignal: _handlePointerSignal,
+                child: canvas,
+              )
+            : canvas,
       ),
     );
   }
@@ -454,6 +682,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
       );
     }
 
+    final selectedNote = vm.selectedNote;
     return ClipRect(
       child: Stack(
         children: [
@@ -496,9 +725,36 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
             ),
           ),
 
-          if (_dragKind != _ActiveDragKind.selectText &&
+          if (widget.isActiveTab && selectedNote != null)
+            Positioned.fill(
+              child: Listener(
+                onPointerDown: (_) => _stopWheel(),
+                // A tall field gets first chance to scroll its own text.
+                onPointerSignal: (event) => GestureBinding
+                    .instance
+                    .pointerSignalResolver
+                    .register(event, _handlePointerSignal),
+                child: InlineNoteEditor(
+                  key: ValueKey((selectedNote.id, vm.editingNoteId)),
+                  vm: vm,
+                  note: selectedNote,
+                  focusNode: _editorFocus,
+                  viewportSize: _viewportSize,
+                  onDone: () {
+                    vm.closeNoteEditor();
+                    _focusNode.requestFocus();
+                  },
+                ),
+              ),
+            ),
+          if (widget.isActiveTab &&
+              _dragKind != _ActiveDragKind.selectText &&
               (vm.selectionDraft != null || vm.selectedHighlightId != null))
-            PdfSelectionToolbar(vm: vm, viewportSize: _viewportSize),
+            PdfSelectionToolbar(
+              key: ObjectKey(vm.selectionDraft),
+              vm: vm,
+              viewportSize: _viewportSize,
+            ),
         ],
       ),
     );
@@ -515,9 +771,6 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     }
     if (_dragKind == _ActiveDragKind.resizeImage) {
       return SystemMouseCursors.resizeUpLeftDownRight;
-    }
-    if (_dragKind == _ActiveDragKind.resizeNoteWidth) {
-      return SystemMouseCursors.resizeLeftRight;
     }
     if (_dragKind == _ActiveDragKind.resizeSheetEdge) {
       return _dragSheetEdge == SheetEdge.left ||
@@ -587,13 +840,8 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     } else {
       final noteHit = vm.hitTestNotes(world.dx, world.dy);
       if (noteHit != null) {
-        vm.setHoveredNoteId(noteHit.note.id);
-        next = switch (noteHit.part) {
-          NoteHitPart.resizeRight => SystemMouseCursors.resizeLeftRight,
-          NoteHitPart.editButton ||
-          NoteHitPart.deleteButton => SystemMouseCursors.click,
-          NoteHitPart.body => SystemMouseCursors.move,
-        };
+        vm.setHoveredNoteId(noteHit.id);
+        next = SystemMouseCursors.move;
       } else {
         vm.setHoveredNoteId(null);
         final imgHit = vm.hitTestImages(world.dx, world.dy);
@@ -625,23 +873,92 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
-    if (event is PointerScrollEvent) {
-      final ctrl =
-          HardwareKeyboard.instance.isControlPressed ||
-          HardwareKeyboard.instance.isMetaPressed;
-      if (ctrl) {
+    if (event is! PointerScrollEvent || event.scrollDelta == Offset.zero) {
+      return;
+    }
+    final ctrl =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    if (ctrl) {
+      _stopWheel();
+      if (event.scrollDelta.dy != 0) {
         final factor = event.scrollDelta.dy < 0 ? 1.12 : 0.89;
         vm.zoomAt(event.localPosition, factor, _viewportSize);
-      } else {
-        vm.panBy(
-          Offset(-event.scrollDelta.dx, -event.scrollDelta.dy),
-          _viewportSize,
-        );
       }
+      return;
+    }
+
+    // Merge a burst into one camera update per display frame. Precision
+    // scrolling already has its own acceleration and inertia.
+    final raw = -event.scrollDelta;
+    final wheel =
+        event.kind == PointerDeviceKind.mouse &&
+        math.max(raw.dx.abs(), raw.dy.abs()) >= 20;
+    // Flutter delivers 53 logical pixels per notch on Linux and 100 at
+    // default Windows settings. Keep the OS multiplier for custom speeds.
+    final gain = switch (defaultTargetPlatform) {
+      TargetPlatform.linux => 120 / 53,
+      TargetPlatform.windows => 120 / 100,
+      _ => 1.7,
+    };
+    final delta = wheel ? raw * gain : raw;
+    final animate = wheel && !MediaQuery.disableAnimationsOf(context);
+    if (_wheelTicker.isActive && _cameraChanged) _stopWheel();
+    if (!_wheelTicker.isActive) {
+      _wheelPan = vm.pan;
+      _wheelZoom = vm.zoom;
+      // A ticker's first elapsed time is zero. Move on that first frame.
+      final rate = View.of(context).display.refreshRate;
+      _wheelFrameUs = (1e6 / (rate > 0 ? rate : 60)).round();
+      _previousWheelUs = -_wheelFrameUs;
+      _wheelTicker.start();
+    }
+    _wheelX.add(delta.dx, _previousWheelUs, animate: animate);
+    _wheelY.add(delta.dy, _previousWheelUs, animate: animate);
+  }
+
+  bool get _cameraChanged => vm.pan != _wheelPan || vm.zoom != _wheelZoom;
+
+  void _advanceWheel(Duration elapsed) {
+    // A page jump, fit command or other camera change takes precedence.
+    if (_cameraChanged) {
+      _stopWheel();
+      return;
+    }
+    // If rendering missed a vsync, taking the entire catch-up step at once
+    // makes a steady wheel appear to alternate between fast and slow frames.
+    // Spread the excess over subsequent frames, at most one frame behind.
+    final late = elapsed.inMicroseconds - _previousWheelUs - _wheelFrameUs;
+    final carry = (late * 2 ~/ 3).clamp(0, _wheelFrameUs);
+    final now = elapsed.inMicroseconds - carry;
+    final delta = Offset(
+      _wheelX.advance(_previousWheelUs, now),
+      _wheelY.advance(_previousWheelUs, now),
+    );
+    _previousWheelUs = now;
+    if (_wheelX.isIdle && _wheelY.isIdle) _wheelTicker.stop();
+    if (delta != Offset.zero) vm.panBy(delta, _viewportSize);
+    _wheelPan = vm.pan;
+  }
+
+  void _stopWheel() {
+    _wheelTicker.stop();
+    _wheelX.clear();
+    _wheelY.clear();
+  }
+
+  void _editOrInsertNote(Offset position) {
+    final world = vm.screenToWorld(position);
+    final note = vm.hitTestNotes(world.dx, world.dy);
+    if (note == null) {
+      vm.createNoteAtScreen(position);
+    } else {
+      vm.selectNote(note.id, openEditor: true);
     }
   }
 
   void _handlePointerDown(PointerDownEvent event) {
+    _stopWheel();
     _focusNode.requestFocus();
 
     final isStylus =
@@ -684,6 +1001,9 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     _dragKind = _ActiveDragKind.none;
     _dragEntityId = null;
     _dragSheetEdge = null;
+    // The inline editor, frame and tools are siblings of this listener. A
+    // pointer reaching the paper has therefore left the text box.
+    if (vm.selectedNoteId != null) vm.selectNote(null);
 
     final isInkTool =
         vm.tool == CanvasTool.pen ||
@@ -732,9 +1052,23 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         return;
       }
       vm.clearTextSelection();
+      if (vm.tool == CanvasTool.textSelect) {
+        _dragKind = _ActiveDragKind.tapText;
+        return;
+      }
     }
 
     if (event.kind == PointerDeviceKind.touch) {
+      if (vm.tool == CanvasTool.placeNote || vm.tool == CanvasTool.panSelect) {
+        final world = vm.screenToWorld(event.localPosition);
+        final note = vm.hitTestNotes(world.dx, world.dy);
+        if (vm.tool == CanvasTool.placeNote ||
+            note != null && vm.fingerAction != FingerAction.useTool) {
+          _dragKind = _ActiveDragKind.placeNote;
+          _dragEntityId = note?.id;
+          return;
+        }
+      }
       switch (vm.fingerAction) {
         case FingerAction.pan:
           _dragKind = _ActiveDragKind.panCanvas;
@@ -775,36 +1109,10 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     if (vm.tool == CanvasTool.panSelect) {
       final world = vm.screenToWorld(event.localPosition);
 
-      // 4a. Check Notes first (topmost visual elements)
-      final noteHit = vm.hitTestNotes(world.dx, world.dy);
-      if (noteHit != null) {
+      // The next tap on a selected block belongs to its inline editor.
+      final note = vm.hitTestNotes(world.dx, world.dy);
+      if (note != null) {
         vm.clearLassoSelection();
-        final note = noteHit.note;
-        if (noteHit.part == NoteHitPart.deleteButton) {
-          vm.deleteNote(note.id);
-          return;
-        }
-        if (noteHit.part == NoteHitPart.editButton) {
-          vm.selectNote(note.id, openEditor: true);
-          return;
-        }
-        if (noteHit.part == NoteHitPart.resizeRight) {
-          vm.selectNote(note.id);
-          _dragKind = _ActiveDragKind.resizeNoteWidth;
-          _dragEntityId = note.id;
-          setState(() {});
-          return;
-        }
-        // Body hit -> detect double-click to edit, otherwise drag ONLY the note
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final isDoubleClick =
-            _lastClickedNoteId == note.id && (nowMs - _lastClickNoteMs) < 340;
-        _lastClickedNoteId = note.id;
-        _lastClickNoteMs = nowMs;
-        if (isDoubleClick) {
-          vm.selectNote(note.id, openEditor: true);
-          return;
-        }
         vm.selectNote(note.id);
         _dragKind = _ActiveDragKind.moveNote;
         _dragEntityId = note.id;
@@ -847,18 +1155,10 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
       // 4d. Empty desk / PDF background -> deselect & pan canvas exclusively
       vm.clearLassoSelection();
-      vm.selectNote(null);
       vm.selectImage(null);
       vm.clearTextSelection();
       _dragKind = _ActiveDragKind.panCanvas;
       setState(() {});
-      return;
-    }
-
-    // 5. Text selection tool
-    if (vm.tool == CanvasTool.textSelect) {
-      // A single click outside an annotation only dismisses its actions.
-      _dragKind = _ActiveDragKind.tapText;
       return;
     }
 
@@ -878,11 +1178,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
     // 7. Unified Transparent Note / Formula block tool
     if (vm.tool == CanvasTool.placeNote) {
-      if (event.kind == PointerDeviceKind.touch) {
-        _dragKind = _ActiveDragKind.placeNote;
-      } else {
-        vm.createNoteAtScreen(event.localPosition);
-      }
+      _editOrInsertNote(event.localPosition);
       return;
     }
 
@@ -925,7 +1221,9 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
 
     if (event.pointer != _dragPointer) return;
     final prev = _lastPointerPos;
-    if (_dragKind == _ActiveDragKind.tapText && prev != null) {
+    if ((_dragKind == _ActiveDragKind.tapText ||
+            _dragKind == _ActiveDragKind.placeNote) &&
+        prev != null) {
       final touch = event.kind == PointerDeviceKind.touch;
       final slop = touch ? kTouchSlop : 3.0;
       if ((event.localPosition - prev).distance < slop) return;
@@ -968,10 +1266,6 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         if (_dragEntityId != null) {
           vm.moveNoteLocally(_dragEntityId!, worldDelta);
         }
-      case _ActiveDragKind.resizeNoteWidth:
-        if (_dragEntityId != null) {
-          vm.resizeNoteWidthLocally(_dragEntityId!, worldDelta.dx);
-        }
       case _ActiveDragKind.resizeSheetEdge:
         if (_dragSheetEdge != null) {
           vm.resizeCanvasEdgeLocally(_dragSheetEdge!, worldDelta);
@@ -1004,6 +1298,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   }
 
   void _resetPinch() {
+    _lastTextTap = null;
     _dragKind = _ActiveDragKind.none;
     _lastPinchMid = null;
     _lastPinchDist = null;
@@ -1037,6 +1332,25 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         _dragKind == _ActiveDragKind.drawInk) {
       vm.appendStrokePoint(event.localPosition, pressure: 0.5);
     }
+    final prevTap = _lastTextTap;
+    _lastTextTap = null;
+    if (!cancel &&
+        vm.tool == CanvasTool.textSelect &&
+        _dragKind == _ActiveDragKind.tapText) {
+      final slop = event.kind == PointerDeviceKind.mouse ? 6.0 : kTouchSlop;
+      if (prevTap != null &&
+          event.kind == prevTap.kind &&
+          event.timeStamp - prevTap.time <= kDoubleTapTimeout &&
+          (prevTap.pos - event.localPosition).distance < slop) {
+        if (vm.selectWordAtScreen(event.localPosition)) _dragEntityId = null;
+      } else {
+        _lastTextTap = (
+          time: event.timeStamp,
+          pos: event.localPosition,
+          kind: event.kind,
+        );
+      }
+    }
     _finishDrag(cancel: cancel);
     if (event.kind != PointerDeviceKind.mouse) vm.updateEraserCursor(null);
   }
@@ -1057,13 +1371,15 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         if (entityId != null) vm.commitImage(entityId);
       case _ActiveDragKind.moveNote:
         if (entityId != null) vm.commitNoteAnchor(entityId);
-      case _ActiveDragKind.resizeNoteWidth:
-        if (entityId != null) vm.commitNoteAnchor(entityId, rerender: true);
       case _ActiveDragKind.resizeSheetEdge:
         vm.commitSheetConfig();
       case _ActiveDragKind.placeNote:
         if (!cancel && lastPos != null && _multiTouchMovedDist < kTouchSlop) {
-          vm.createNoteAtScreen(lastPos);
+          if (entityId != null && vm.tool == CanvasTool.panSelect) {
+            vm.selectNote(entityId);
+          } else {
+            _editOrInsertNote(lastPos);
+          }
         }
       case _ActiveDragKind.drawInk:
         if (cancel) {
@@ -1095,54 +1411,55 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
     setState(() {});
   }
 
-  Future<void> _exportPdf() => _withOverlayPaused(() async {
-    final navigator = Navigator.of(context);
-    final progress = DialogRoute<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const PopScope(
-        canPop: false,
-        child: AlertDialog(
-          content: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox.square(
-                dimension: 22,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.5,
-                  color: PasteColors.ink,
-                ),
+  Future<void> _exportPdf({Set<String>? selectedIds}) =>
+      _withOverlayPaused(() async {
+        final navigator = Navigator.of(context);
+        final progress = DialogRoute<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const PopScope(
+            canPop: false,
+            child: AlertDialog(
+              content: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox.square(
+                    dimension: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.5,
+                      color: PasteColors.ink,
+                    ),
+                  ),
+                  SizedBox(width: 16),
+                  Text('正在导出 PDF…'),
+                ],
               ),
-              SizedBox(width: 16),
-              Text('正在导出 PDF…'),
-            ],
+            ),
           ),
-        ),
-      ),
-    );
-    unawaited(navigator.push(progress));
-    try {
-      await vm.exportPdf((file, name) async {
-        if (!mounted) return null;
-        if (FilePicker.supportsSaveFileFromStream) {
-          return FilePicker.saveFileFromStream(
-            dialogTitle: '导出 PDF',
-            fileName: name,
-            mimeType: 'application/pdf',
-            data: file.openRead().map(Uint8List.fromList),
-          );
-        }
-        return FilePicker.saveFile(
-          dialogTitle: '导出 PDF',
-          fileName: name,
-          mimeType: 'application/pdf',
-          bytes: await file.readAsBytes(),
         );
+        unawaited(navigator.push(progress));
+        try {
+          await vm.exportPdf((file, name) async {
+            if (!mounted) return null;
+            if (FilePicker.supportsSaveFileFromStream) {
+              return FilePicker.saveFileFromStream(
+                dialogTitle: '导出 PDF',
+                fileName: name,
+                mimeType: 'application/pdf',
+                data: file.openRead().map(Uint8List.fromList),
+              );
+            }
+            return FilePicker.saveFile(
+              dialogTitle: '导出 PDF',
+              fileName: name,
+              mimeType: 'application/pdf',
+              bytes: await file.readAsBytes(),
+            );
+          }, selectedIds: selectedIds);
+        } finally {
+          if (progress.isActive) navigator.removeRoute(progress);
+        }
       });
-    } finally {
-      if (progress.isActive) navigator.removeRoute(progress);
-    }
-  });
 
   Future<void> _pickAndInsertImage() async {
     _setMenuOpen(true);
@@ -1173,6 +1490,61 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
   // Touch reader page navigation and margin notes.
   // ===========================================================================
 
+  Future<void> _deleteSelectedPages(Set<String> ids) =>
+      _withOverlayPaused(() async {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text('删除所选的 ${ids.length} 页？'),
+            content: const Text('所选页上的笔迹、批注和图片也会删除。原 PDF 文件会保留。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: PasteColors.crimson,
+                ),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        );
+        if (mounted && ok == true) {
+          final deleted = await vm.editPages(
+            ids,
+            PageBatchAction.delete,
+            _viewportSize,
+          );
+          if (mounted && deleted) _offerRestore(ids);
+        }
+      });
+
+  void _offerRestore(Set<String> ids) {
+    final compact =
+        MediaQuery.sizeOf(context).width < PasteBreakpoints.compactMax;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('已删除 ${ids.length} 页'),
+          persist: false,
+          behavior: SnackBarBehavior.floating,
+          margin: compact ? const EdgeInsets.fromLTRB(15, 5, 15, 58) : null,
+          action: SnackBarAction(
+            label: '撤销',
+            onPressed: () {
+              if (mounted) {
+                vm.editPages(ids, PageBatchAction.restore, _viewportSize);
+              }
+            },
+          ),
+        ),
+      );
+  }
+
   Future<void> _confirmDeletePage(PageLayout page) =>
       _withOverlayPaused(() async {
         final confirmed = await showDialog<bool>(
@@ -1200,6 +1572,9 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen> {
         );
         if (mounted && confirmed == true) {
           await vm.editPage(page, PageAction.delete, _viewportSize);
+          if (mounted && !vm.layout.pages.any((p) => p.id == page.id)) {
+            _offerRestore({page.id});
+          }
         }
       });
 

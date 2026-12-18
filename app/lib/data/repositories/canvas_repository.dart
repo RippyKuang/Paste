@@ -30,6 +30,47 @@ class CanvasRepository {
     return CanvasStateModel.fromJson(raw);
   }
 
+  Future<CanvasStateModel> insertPdfs(
+    String itemId, {
+    required int sourceCount,
+    required String after,
+    required List<(String, int)> files,
+  }) async {
+    final raw = await _ffi.invokeInBackground('insert_pdfs', {
+      'itemId': itemId,
+      'sourceCount': sourceCount,
+      'after': after,
+      'files': [
+        for (final (path, count) in files) [path, count],
+      ],
+    }) as Map<String, dynamic>;
+    return CanvasStateModel.fromJson(raw);
+  }
+
+  String? localPdfPath(String sha) {
+    final info = _ffi.invoke('get_blob_path', {'kind': 'pdf', 'sha256': sha});
+    return info['exists'] == true ? info['path'] as String : null;
+  }
+
+  Future<CanvasStateModel> editPages(
+    String itemId, {
+    required int sourceCount,
+    required Set<String> pageIds,
+    required PageBatchAction action,
+    String? before,
+  }) async {
+    final raw = _ffi.invoke('edit_pages', {
+      'itemId': itemId,
+      'sourceCount': sourceCount,
+      'batch': {
+        'action': action.name,
+        'pageIds': pageIds.toList(),
+        'before': before,
+      },
+    }) as Map<String, dynamic>;
+    return CanvasStateModel.fromJson(raw);
+  }
+
   Future<void> setSheetConfig(String itemId, SheetConfig config) async {
     _ffi.invoke('set_sheet_config', {
       'itemId': itemId,
@@ -42,6 +83,7 @@ class CanvasRepository {
     required String title,
     required String? pdfPath,
     required DocumentLayout layout,
+    Set<String>? selectedIds,
     required Future<T> Function(File file) save,
   }) async {
     Map<String, dynamic> describePage(PageLayout page) {
@@ -70,6 +112,7 @@ class CanvasRepository {
         'layout': {
           'title': title,
           'infinite': layout.isInfinite,
+          'selectedIds': ?selectedIds?.toList(),
           'pages': layout.pages.map(describePage).toList(),
         },
       });

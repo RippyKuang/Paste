@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 
 import '../../../../data/repositories/library_repository.dart';
 import '../../../../domain/models/library_models.dart';
+import '../../../../domain/models/library_search.dart';
+import 'library_citations.dart';
 
 enum LibraryScope {
   all,
@@ -24,9 +26,11 @@ class LibraryViewModel extends ChangeNotifier {
   LibraryViewModel({
     required LibraryRepository repository,
     this.onCatalogReloaded,
-  }) : _repo = repository;
+  }) : _repo = repository,
+       citations = LibraryCitations(repository);
 
   final LibraryRepository _repo;
+  final LibraryCitations citations;
   final ValueChanged<List<LiteratureItem>>? onCatalogReloaded;
 
   List<CollectionTreeNode> _collectionTree = const [];
@@ -34,6 +38,8 @@ class LibraryViewModel extends ChangeNotifier {
 
   List<LiteratureItem> _allItems = const [];
   List<LiteratureItem> get allItems => _allItems;
+  Map<String, LiteratureItem> _byId = const {};
+  LiteratureItem? findItemById(String id) => _byId[id];
 
   List<LiteratureItem> _trashedItems = const [];
   List<LiteratureItem> get trashedItems => _trashedItems;
@@ -49,6 +55,17 @@ class LibraryViewModel extends ChangeNotifier {
 
   LibraryScope _scope = LibraryScope.all;
   LibraryScope get scope => _scope;
+
+  String? get emptySearchMessage {
+    if (_scope == LibraryScope.recent) {
+      return searchText.trim().isEmpty && _selectedTagIds.isEmpty
+          ? '打开过的文献和独立笔记会按阅读顺序显示在这里'
+          : '最近阅读中没有匹配的条目';
+    }
+    if (searchStatuses.isNotEmpty) return '没有符合筛选条件的文献';
+    if (_search.keywords.isNotEmpty) return '没有匹配的条目';
+    return null;
+  }
 
   String? _activeCollectionId;
   String? get activeCollectionId => _activeCollectionId;
@@ -71,11 +88,17 @@ class LibraryViewModel extends ChangeNotifier {
     return _tags.where((t) => t.name.toLowerCase().contains(q)).toList();
   }
 
-  String _searchText = '';
-  String get searchText => _searchText;
+  LibrarySearch _search = LibrarySearch.empty;
+  String get searchText => _search.raw;
+  List<ReadingStatus> get searchStatuses =>
+      _scope == LibraryScope.status && _activeStatus != null
+      ? [_activeStatus!]
+      : _search.statuses;
 
   LibrarySortField _sortField = LibrarySortField.year;
-  LibrarySortField get sortField => _sortField;
+  bool _recentColumnSort = false;
+  LibrarySortField? get sortField =>
+      _scope == LibraryScope.recent && !_recentColumnSort ? null : _sortField;
 
   bool _sortAscending = false;
   bool get sortAscending => _sortAscending;
@@ -86,11 +109,19 @@ class LibraryViewModel extends ChangeNotifier {
   Map<String, List<SearchHit>> _searchHitsByItem = const {};
   Map<String, List<SearchHit>> get searchHitsByItem => _searchHitsByItem;
 
-  String? _selectedItemId;
+  final Set<String> _selectedItemIds = {};
+  bool _touchSelection = false;
+  bool get touchSelecting => _touchSelection && selectedCount > 0;
+  int get selectedCount => _selectedItemIds.length;
+  bool isItemSelected(String id) => _selectedItemIds.contains(id);
+  List<LiteratureItem> get selectedItems =>
+      _items.where((item) => isItemSelected(item.id)).toList(growable: false);
+
+  // Only single-item actions and the inspector have an unambiguous target.
   LiteratureItem? get selectedItem {
-    if (_selectedItemId == null) return null;
+    if (selectedCount != 1) return null;
     for (final i in _items) {
-      if (i.id == _selectedItemId) return i;
+      if (isItemSelected(i.id)) return i;
     }
     return null;
   }
@@ -113,6 +144,9 @@ class LibraryViewModel extends ChangeNotifier {
   String? get statusMessage => _statusMessage;
 
   Timer? _searchDebounce;
+  bool _disposed = false;
+  final _retrieving = <String>{};
+  bool retrieving(String id) => _retrieving.contains(id);
 
   Future<void> initialize() async {
     _isLoading = true;
@@ -150,12 +184,21 @@ class LibraryViewModel extends ChangeNotifier {
     _collectionTree = await _repo.getCollectionTree();
     _tags = await _repo.listTags();
     _smartFilters = await _repo.listSmartFilters();
-    _allItems = await _repo.queryItems(const FilterQuery());
-    _trashedItems = await _repo.listTrashedItems();
-    await _runCurrentQuery();
-    if (_selectedItemId != null) {
-      _selectedItemLinks = await _repo.getItemLinks(_selectedItemId!);
+    // A parent deletion or sync can remove the open folder indirectly.
+    if (_scope == LibraryScope.collection &&
+        !flattenCollections().any((c) => c.id == _activeCollectionId)) {
+      _scope = LibraryScope.all;
+      _activeCollectionId = null;
+    } else if (_scope == LibraryScope.smartFilter) {
+      _activeSmartFilter = _smartFilters
+          .where((f) => f.id == _activeSmartFilter?.id)
+          .firstOrNull;
+      if (_activeSmartFilter == null) _scope = LibraryScope.all;
     }
+    _allItems = await _repo.queryItems(const FilterQuery());
+    _byId = {for (final item in _allItems) item.id: item};
+    _trashedItems = await _repo.listTrashedItems();
+    await _runCurrentQuery(refreshLinks: true);
     onCatalogReloaded?.call(_allItems);
   }
 
@@ -171,14 +214,15 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   FilterQuery buildActiveFilter() {
+    final keywords = _search.keywords;
     if (_scope == LibraryScope.smartFilter && _activeSmartFilter != null) {
       final base = _activeSmartFilter!.query;
       return FilterQuery(
-        text: _searchText.trim().isNotEmpty ? _searchText.trim() : base.text,
+        text: keywords.isNotEmpty ? keywords : base.text,
         collectionId: base.collectionId,
         includeSubcollections: base.includeSubcollections,
         tagIds: {...base.tagIds, ..._selectedTagIds}.toList(),
-        statuses: base.statuses,
+        statuses: searchStatuses.isEmpty ? base.statuses : searchStatuses,
         starredOnly: base.starredOnly,
         yearFrom: base.yearFrom,
         yearTo: base.yearTo,
@@ -186,24 +230,28 @@ class LibraryViewModel extends ChangeNotifier {
       );
     }
     return FilterQuery(
-      text: _searchText.trim().isNotEmpty ? _searchText.trim() : null,
+      text: keywords.isNotEmpty ? keywords : null,
       collectionId: _scope == LibraryScope.collection
           ? _activeCollectionId
           : null,
       includeSubcollections: true,
       tagIds: _selectedTagIds.toList(),
-      statuses: _scope == LibraryScope.status && _activeStatus != null
-          ? [_activeStatus!]
-          : const [],
+      statuses: searchStatuses,
       starredOnly: _scope == LibraryScope.starred ? true : null,
       unfiledOnly: _scope == LibraryScope.unfiled ? true : null,
     );
   }
 
-  Future<void> _runCurrentQuery() async {
+  Future<void> _runCurrentQuery({bool refreshLinks = false}) async {
     if (_scope == LibraryScope.trash) {
       var list = List<LiteratureItem>.from(_trashedItems);
-      final q = _searchText.trim().toLowerCase();
+      final q = _search.keywords.toLowerCase();
+      final statuses = searchStatuses;
+      if (statuses.isNotEmpty) {
+        list.removeWhere(
+          (i) => i.isStandaloneNote || !statuses.contains(i.readingStatus),
+        );
+      }
       if (q.isNotEmpty) {
         list = list
             .where(
@@ -217,48 +265,37 @@ class LibraryViewModel extends ChangeNotifier {
       _items = _sortItems(list);
       _searchHitsByItem = const {};
     } else if (_scope == LibraryScope.recent) {
-      final filter = buildActiveFilter();
-      final queried = await _repo.queryItems(filter);
-      final list = List<LiteratureItem>.from(queried)
-        ..sort((a, b) {
-          final aReading =
-              a.readingStatus == ReadingStatus.reading ||
-                  a.readingStatus == ReadingStatus.reproducing
-              ? 1
-              : 0;
-          final bReading =
-              b.readingStatus == ReadingStatus.reading ||
-                  b.readingStatus == ReadingStatus.reproducing
-              ? 1
-              : 0;
-          final cmp = bReading.compareTo(aReading);
-          if (cmp != 0) return cmp;
-          return b.updatedAt.compareTo(a.updatedAt);
-        });
-      _items = list.take(50).toList();
+      final matches = searchText.trim().isEmpty && _selectedTagIds.isEmpty
+          ? _allItems
+          : await _repo.queryItems(buildActiveFilter());
+      final byId = {for (final item in matches) item.id: item};
+      final recent = [for (final id in _repo.recentItemIds()) ?byId[id]];
+      _items = _recentColumnSort ? _sortItems(recent) : recent;
       await _updateSearchHits();
     } else {
       final filter = buildActiveFilter();
       final queried = await _repo.queryItems(filter);
       _items = _sortItems(switch (_scope) {
         LibraryScope.notes => queried.where((i) => i.isStandaloneNote),
-        LibraryScope.status => queried.where((i) => !i.isStandaloneNote),
         _ => queried,
       });
       await _updateSearchHits();
     }
 
     // A toolbar action must never operate on a hidden row from another view.
-    if (_selectedItemId != null &&
-        !_items.any((i) => i.id == _selectedItemId)) {
-      _selectedItemId = null;
-      _selectedItemLinks = const ItemLinks();
+    if (_selectedItemIds.isNotEmpty) {
+      final previousCount = selectedCount;
+      _selectedItemIds.retainAll(_items.map((i) => i.id));
+      if (selectedCount == 0) _touchSelection = false;
+      if (refreshLinks || selectedCount != previousCount) {
+        await _refreshSelectedItemLinks();
+      }
     }
   }
 
   Future<void> _updateSearchHits() async {
-    if (_searchText.trim().isNotEmpty) {
-      final hits = await _repo.fullTextSearch(_searchText.trim(), limit: 80);
+    if (_search.keywords.isNotEmpty) {
+      final hits = await _repo.fullTextSearch(_search.keywords, limit: 80);
       final map = <String, List<SearchHit>>{};
       for (final h in hits) {
         map.putIfAbsent(h.itemId, () => []).add(h);
@@ -296,7 +333,7 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   void setSort(LibrarySortField field) {
-    if (_sortField == field) {
+    if (sortField == field) {
       _sortAscending = !_sortAscending;
     } else {
       _sortField = field;
@@ -305,6 +342,7 @@ class LibraryViewModel extends ChangeNotifier {
           field == LibrarySortField.creator ||
           field == LibrarySortField.venue;
     }
+    if (_scope == LibraryScope.recent) _recentColumnSort = true;
     _items = _sortItems(_items);
     notifyListeners();
   }
@@ -315,7 +353,25 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   void setScopeAll() => _setLibraryScope(LibraryScope.all);
-  void setScopeRecent() => _setLibraryScope(LibraryScope.recent);
+  void setScopeRecent() {
+    _recentColumnSort = false;
+    _setLibraryScope(LibraryScope.recent);
+  }
+
+  void recordRead(String id) {
+    try {
+      _repo.recordRead(id);
+    } catch (error) {
+      // A local history write should never prevent opening the paper.
+      debugPrint('Could not record recent read: $error');
+      return;
+    }
+    if (_scope == LibraryScope.recent) {
+      _recentColumnSort = false;
+      unawaited(_refreshQuery());
+    }
+  }
+
   void setScopeNotes() => _setLibraryScope(LibraryScope.notes);
   void setScopeStarred() => _setLibraryScope(LibraryScope.starred);
   void setScopeUnfiled() => _setLibraryScope(LibraryScope.unfiled);
@@ -329,8 +385,12 @@ class LibraryViewModel extends ChangeNotifier {
     _refreshQuery();
   }
 
-  void setScopeStatus(ReadingStatus status) {
-    _scope = LibraryScope.status;
+  void setScopeStatus(ReadingStatus? status) {
+    // Mobile shortcuts, including “全部”, replace any typed status.
+    if (_search.statuses.isNotEmpty) {
+      _search = LibrarySearch.parse(_search.keywords);
+    }
+    _scope = status == null ? LibraryScope.all : LibraryScope.status;
     _activeStatus = status;
     _activeCollectionId = null;
     _activeSmartFilter = null;
@@ -373,8 +433,21 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setSearchStatus(ReadingStatus? status) {
+    if (_scope == LibraryScope.status && status == null) {
+      setScopeAll();
+      return;
+    }
+    final keywords = _search.keywords;
+    setSearchText(status == null ? keywords : '${status.label} $keywords');
+  }
+
   void setSearchText(String text) {
-    _searchText = text;
+    _search = LibrarySearch.parse(text);
+    if (_scope == LibraryScope.status && _search.statuses.isNotEmpty) {
+      _scope = LibraryScope.all;
+      _activeStatus = null;
+    }
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 120), _refreshQuery);
     notifyListeners();
@@ -385,14 +458,39 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> selectItem(String? itemId) async {
-    _selectedItemId = itemId;
-    if (itemId != null) {
-      _selectedItemLinks = await _repo.getItemLinks(itemId);
-    } else {
-      _selectedItemLinks = const ItemLinks();
+  void beginTouchSelection(String id) {
+    if (!touchSelecting) {
+      _selectedItemIds.clear();
     }
+    _touchSelection = true;
+    _selectedItemIds.add(id);
+    _selectedItemLinks = const ItemLinks();
     notifyListeners();
+  }
+
+  void selectAllVisible() {
+    _selectedItemIds.addAll(_items.map((i) => i.id));
+    _selectedItemLinks = const ItemLinks();
+    notifyListeners();
+  }
+
+  Future<void> selectItem(String? itemId, {bool toggle = false}) async {
+    if (!toggle || itemId == null) _touchSelection = false;
+    if (!toggle || itemId == null) _selectedItemIds.clear();
+    if (itemId != null && !_selectedItemIds.add(itemId)) {
+      _selectedItemIds.remove(itemId);
+    }
+    if (selectedCount == 0) _touchSelection = false;
+    await _refreshSelectedItemLinks();
+    notifyListeners();
+  }
+
+  Future<void> _refreshSelectedItemLinks() async {
+    _selectedItemLinks = const ItemLinks();
+    if (selectedCount != 1) return;
+    final id = _selectedItemIds.single;
+    final links = await _repo.getItemLinks(id);
+    if (selectedCount == 1 && isItemSelected(id)) _selectedItemLinks = links;
   }
 
   // ---- Collection CRUD ----
@@ -413,6 +511,14 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setCollectionColor(String id, String color) async {
+    final col = flattenCollections().where((c) => c.id == id).firstOrNull;
+    if (col == null || col.color.toUpperCase() == color) return;
+    await _repo.renameCollection(id, col.name, color: color);
+    _collectionTree = await _repo.getCollectionTree();
+    notifyListeners();
+  }
+
   Future<void> moveCollection(String id, String? newParentId) async {
     await _repo.moveCollection(id, newParentId);
     await _reloadAll();
@@ -421,37 +527,60 @@ class LibraryViewModel extends ChangeNotifier {
 
   Future<void> deleteCollection(String id) async {
     await _repo.deleteCollection(id);
-    if (_activeCollectionId == id) {
-      _scope = LibraryScope.all;
-      _activeCollectionId = null;
-    }
     await _reloadAll();
     notifyListeners();
   }
 
   // ---- Item Mutations & Many-to-Many ----
 
+  // Refresh just once per action, including after a partially completed batch.
+  Future<void> _updateItems(
+    Iterable<String> itemIds,
+    Future<void> Function(String) update, {
+    String? message,
+  }) async {
+    final ids = itemIds.toSet();
+    if (ids.isEmpty) return;
+    try {
+      for (final id in ids) {
+        await update(id);
+      }
+      if (message != null) _statusMessage = message;
+    } finally {
+      await _reloadAll();
+      notifyListeners();
+    }
+  }
+
   Future<void> toggleItemCollection(
     String itemId,
     String collectionId,
     bool member,
-  ) async {
-    await _repo.setItemCollection(itemId, collectionId, member: member);
-    await _reloadAll();
-    _flash(member ? '已归入分类（逻辑引用，未复制 PDF）' : '已从该分类移除');
-  }
+  ) => setItemsCollection([itemId], collectionId, member);
 
-  Future<void> setItemReadingStatus(String itemId, ReadingStatus status) async {
-    await _repo.setItemReadingStatus(itemId, status);
-    await _reloadAll();
-    notifyListeners();
-  }
+  Future<void> setItemsCollection(
+    Iterable<String> itemIds,
+    String collectionId,
+    bool member,
+  ) => _updateItems(
+    itemIds,
+    (id) => _repo.setItemCollection(id, collectionId, member: member),
+    message: member ? '已归入分类（逻辑引用，未复制 PDF）' : '已从该分类移除',
+  );
 
-  Future<void> setItemStarred(String itemId, bool starred) async {
-    await _repo.setItemStarred(itemId, starred);
-    await _reloadAll();
-    notifyListeners();
-  }
+  Future<void> setItemReadingStatus(String itemId, ReadingStatus status) =>
+      setItemsReadingStatus([itemId], status);
+
+  Future<void> setItemsReadingStatus(
+    Iterable<String> ids,
+    ReadingStatus status,
+  ) => _updateItems(ids, (id) => _repo.setItemReadingStatus(id, status));
+
+  Future<void> setItemStarred(String itemId, bool starred) =>
+      setItemsStarred([itemId], starred);
+
+  Future<void> setItemsStarred(Iterable<String> ids, bool starred) =>
+      _updateItems(ids, (id) => _repo.setItemStarred(id, starred));
 
   Future<void> saveItem(LiteratureItem item, {bool silent = false}) async {
     if (item.deleted || !_allItems.any((i) => i.id == item.id)) return;
@@ -465,7 +594,10 @@ class LibraryViewModel extends ChangeNotifier {
   }
 
   void _selectCreatedItem(LiteratureItem item) {
-    _selectedItemId = item.id;
+    _touchSelection = false;
+    _selectedItemIds
+      ..clear()
+      ..add(item.id);
     if (!item.isStandaloneNote &&
         _scope != LibraryScope.notes &&
         _scope != LibraryScope.trash) {
@@ -481,7 +613,7 @@ class LibraryViewModel extends ChangeNotifier {
     _activeSmartFilter = null;
     _selectedTagIds.clear();
     _searchDebounce?.cancel();
-    _searchText = '';
+    _search = LibrarySearch.empty;
   }
 
   Future<LiteratureItem> createBlankItem({
@@ -523,32 +655,39 @@ class LibraryViewModel extends ChangeNotifier {
     return createBlankItem(title: name, itemType: ItemType.note);
   }
 
-  Future<void> deleteItem(String itemId) async {
-    await _repo.deleteItem(itemId);
-    if (_selectedItemId == itemId) _selectedItemId = null;
-    await _reloadAll();
-    _flash('已移入回收站');
-  }
+  Future<void> deleteItem(String itemId) => deleteItems([itemId]);
 
-  Future<void> restoreItem(String itemId) async {
-    await _repo.restoreItem(itemId);
-    await _reloadAll();
-    _flash('已从回收站还原');
-  }
+  Future<void> deleteItems(Iterable<String> ids) =>
+      _updateItems(ids, _repo.deleteItem, message: '已移入回收站');
 
-  Future<void> permanentDeleteItem(String itemId) async {
-    await _repo.permanentDeleteItem(itemId);
-    if (_selectedItemId == itemId) _selectedItemId = null;
-    await _reloadAll();
-    _flash('已彻底删除条目');
+  Future<void> restoreItem(String itemId) => restoreItems([itemId]);
+
+  Future<void> restoreItems(Iterable<String> ids) =>
+      _updateItems(ids, _repo.restoreItem, message: '已从回收站还原');
+
+  Future<void> permanentDeleteItem(String itemId) =>
+      permanentDeleteItems([itemId]);
+
+  Future<void> permanentDeleteItems(Iterable<String> ids) {
+    // A sync may have restored some items while the dialog was open.
+    final trashed = _trashedItems.map((item) => item.id).toSet();
+    return _updateItems(
+      ids.where(trashed.contains),
+      _repo.permanentDeleteItem,
+      message: '已彻底删除条目',
+    );
   }
 
   Future<void> attachPdfToItem(String itemId, String pdfPath) async {
     _isLoading = true;
     notifyListeners();
     try {
-      await _repo.attachPdf(itemId, pdfPath);
+      final linked = await _repo.attachPdf(itemId, pdfPath);
       await _reloadAll();
+      if (linked.authors.isEmpty &&
+          (linked.arxivId != null || linked.doi != null)) {
+        unawaited(retrieveMetadata(itemId, automatic: true));
+      }
       _flash('已关联 PDF 附件');
     } catch (e) {
       _flash('关联 PDF 失败：$e');
@@ -590,12 +729,13 @@ class LibraryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deleteTag(String tagId) async {
-    _selectedTagIds.remove(tagId);
-    await _repo.deleteTag(tagId);
-    await _reloadAll();
-    notifyListeners();
-  }
+  Future<void> deleteTag(String tagId) => deleteTags([tagId]);
+
+  Future<void> deleteTags(Iterable<String> ids) =>
+      _updateItems(ids, (id) async {
+        await _repo.deleteTag(id);
+        _selectedTagIds.remove(id);
+      });
 
   Future<void> toggleItemTag(String itemId, String tagId, bool attached) async {
     await _repo.setItemTag(itemId, tagId, attached: attached);
@@ -612,12 +752,24 @@ class LibraryViewModel extends ChangeNotifier {
     _flash('已保存智能检索「$name」');
   }
 
+  Future<void> renameSmartFilter(String id, String name) async {
+    final current = _smartFilters.where((f) => f.id == id).firstOrNull;
+    if (current == null || current.name == name) return;
+    await _repo.upsertSmartFilter(
+      SmartFilterModel(
+        id: current.id,
+        name: name,
+        icon: current.icon,
+        query: current.query,
+        sortOrder: current.sortOrder,
+      ),
+    );
+    await _reloadAll();
+    notifyListeners();
+  }
+
   Future<void> deleteSmartFilter(String id) async {
     await _repo.deleteSmartFilter(id);
-    if (_activeSmartFilter?.id == id) {
-      _scope = LibraryScope.all;
-      _activeSmartFilter = null;
-    }
     await _reloadAll();
     notifyListeners();
   }
@@ -627,6 +779,11 @@ class LibraryViewModel extends ChangeNotifier {
     required String dstItemId,
     required String label,
   }) async {
+    if (srcItemId == dstItemId ||
+        !_byId.containsKey(srcItemId) ||
+        !_byId.containsKey(dstItemId)) {
+      return;
+    }
     await _repo.addDocLink(
       DocLinkModel(
         id: '',
@@ -635,13 +792,13 @@ class LibraryViewModel extends ChangeNotifier {
         label: label,
       ),
     );
-    await _reloadAll();
+    await _refreshSelectedItemLinks();
     _flash('已建立跨文献关联');
   }
 
   Future<void> deleteLink(String linkId) async {
     await _repo.deleteDocLink(linkId);
-    await _reloadAll();
+    await _refreshSelectedItemLinks();
     notifyListeners();
   }
 
@@ -660,11 +817,14 @@ class LibraryViewModel extends ChangeNotifier {
       final item = await _repo.importPdf(
         path,
         collectionIds: cols,
-        fetchOnline: fetchOnline,
+        fetchOnline: false,
       );
       _selectCreatedItem(item);
       await _reloadAll();
       _flash('已导入：${item.title}');
+      if (fetchOnline && (item.arxivId != null || item.doi != null)) {
+        unawaited(retrieveMetadata(item.id, automatic: true));
+      }
       return item;
     } catch (e) {
       _flash('导入 PDF 失败：$e');
@@ -672,6 +832,22 @@ class LibraryViewModel extends ChangeNotifier {
     } finally {
       _isLoading = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> retrieveMetadata(String itemId, {bool automatic = false}) async {
+    if (_disposed || !_retrieving.add(itemId)) return;
+    notifyListeners();
+    try {
+      await _repo.retrieveMetadata(itemId, automatic: automatic);
+      if (_disposed) return;
+      await _reloadAll();
+      if (!automatic && !_disposed) _flash('已更新论文元数据');
+    } catch (e) {
+      if (!automatic && !_disposed) _flash('未能检索元数据，请检查 DOI、arXiv 编号或网络连接');
+    } finally {
+      _retrieving.remove(itemId);
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -790,13 +966,6 @@ class LibraryViewModel extends ChangeNotifier {
     return out;
   }
 
-  LiteratureItem? findItemById(String id) {
-    for (final i in _allItems) {
-      if (i.id == id) return i;
-    }
-    return null;
-  }
-
   void _flash(String msg) {
     _statusMessage = msg;
     notifyListeners();
@@ -808,7 +977,9 @@ class LibraryViewModel extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _searchDebounce?.cancel();
+    citations.dispose();
     super.dispose();
   }
 }

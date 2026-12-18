@@ -281,7 +281,7 @@ fn unquote_js_string(raw: &str) -> Option<String> {
 /// many-to-many memberships, tags, bibliographic metadata, standalone PDFs, and PDF attachments.
 ///
 /// Safe to invoke repeatedly: matches existing items by `zotero_key`, DOI, or `(title, year)`,
-/// preserves Paste reading status / stars / ratings, skips re-hashing existing PDFs, and
+/// preserves Paste removals, reading status, stars and ratings, skips re-hashing existing PDFs, and
 /// executes under a single batched CRDT + SQLite index commit.
 pub fn import_zotero_data_dir(
     vault: &PasteVault,
@@ -705,67 +705,51 @@ fn run_zotero_migration(
         }
 
         let mut col_id_map: HashMap<i64, String> = HashMap::new();
+        let mut skipped_cols = HashSet::new();
         let mut pending = zcols;
-        for _pass in 0..32 {
-            if pending.is_empty() {
-                break;
-            }
+        while !pending.is_empty() {
+            let count = pending.len();
             let mut next_pending = Vec::new();
-            let mut progressed = false;
             for c in pending {
-                let ready = match c.parent_zid {
-                    None => true,
-                    Some(pid) => col_id_map.contains_key(&pid),
-                };
-                if ready {
-                    let parent_paste_id = c.parent_zid.and_then(|pid| col_id_map.get(&pid).cloned());
-                    let key = (parent_paste_id.clone(), c.name.trim().to_lowercase());
-                    let paste_id = if let Some(existing_id) = col_by_parent_name.get(&key) {
-                        existing_id.clone()
-                    } else {
-                        let created = catalog.create_collection(
-                            &new_id(),
-                            parent_paste_id.as_deref(),
-                            c.name.trim(),
-                            "folder",
-                            "#3B82F6",
-                            next_col_order,
-                        )?;
-                        next_col_order += 1;
-                        summary.collections_imported += 1;
-                        mutated = true;
-                        col_by_parent_name.insert(key, created.id.clone());
-                        created.id
-                    };
-                    col_id_map.insert(c.zid, paste_id);
-                    progressed = true;
-                } else {
-                    next_pending.push(c);
+                // Children of a deleted folder must not reappear as root orphans.
+                if c.parent_zid.is_some_and(|pid| skipped_cols.contains(&pid)) {
+                    skipped_cols.insert(c.zid);
+                    continue;
                 }
+                let parent = c.parent_zid.and_then(|pid| col_id_map.get(&pid).cloned());
+                if c.parent_zid.is_some() && parent.is_none() {
+                    next_pending.push(c);
+                    continue;
+                }
+                if catalog.removed_zotero_collection(parent.as_deref(), &c.name) {
+                    skipped_cols.insert(c.zid);
+                    continue;
+                }
+                let key = (parent.clone(), c.name.trim().to_lowercase());
+                let paste_id = if let Some(existing_id) = col_by_parent_name.get(&key) {
+                    existing_id.clone()
+                } else {
+                    let created = catalog.create_collection(
+                        &new_id(),
+                        parent.as_deref(),
+                        c.name.trim(),
+                        "folder",
+                        "#3B82F6",
+                        next_col_order,
+                    )?;
+                    next_col_order += 1;
+                    summary.collections_imported += 1;
+                    mutated = true;
+                    col_by_parent_name.insert(key, created.id.clone());
+                    created.id
+                };
+                col_id_map.insert(c.zid, paste_id);
             }
             pending = next_pending;
-            if !progressed {
-                // Orphan fallback -> attach to root
-                for c in pending.drain(..) {
-                    let key = (None, c.name.trim().to_lowercase());
-                    let paste_id = if let Some(existing_id) = col_by_parent_name.get(&key) {
-                        existing_id.clone()
-                    } else {
-                        let created = catalog.create_collection(
-                            &new_id(),
-                            None,
-                            c.name.trim(),
-                            "folder",
-                            "#3B82F6",
-                            next_col_order,
-                        )?;
-                        next_col_order += 1;
-                        summary.collections_imported += 1;
-                        mutated = true;
-                        col_by_parent_name.insert(key, created.id.clone());
-                        created.id
-                    };
-                    col_id_map.insert(c.zid, paste_id);
+            // Missing or cyclic parent references fall back to the same root rules.
+            if pending.len() == count {
+                for c in &mut pending {
+                    c.parent_zid = None;
                 }
             }
         }
@@ -778,6 +762,9 @@ fn run_zotero_migration(
         }
         let mut tag_id_map: HashMap<i64, String> = HashMap::new();
         for (ztid, name) in ztags {
+            if catalog.removed_zotero_tag(&name) {
+                continue;
+            }
             let norm = name.trim().to_lowercase();
             let paste_tag_id = if let Some(existing_id) = tag_by_name.get(&norm) {
                 existing_id.clone()
@@ -883,13 +870,13 @@ fn run_zotero_migration(
                 .filter(|s| !s.is_empty());
             let abstract_text = fields.get("abstractNote").cloned().unwrap_or_default();
 
-            let incoming_col_ids: Vec<String> = raw_item_cols
+            let mut incoming_col_ids: Vec<String> = raw_item_cols
                 .remove(&zitem.ziid)
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|zcid| col_id_map.get(&zcid).cloned())
                 .collect();
-            let incoming_tag_ids: Vec<String> = raw_item_tags
+            let mut incoming_tag_ids: Vec<String> = raw_item_tags
                 .remove(&zitem.ziid)
                 .unwrap_or_default()
                 .into_iter()
@@ -920,6 +907,12 @@ fn run_zotero_migration(
                 let mut updated = existing.clone();
                 let mut changed = false;
 
+                // Import new memberships without undoing explicit Paste edits.
+                // Filter before comparing so an unchanged source produces no new ops.
+                incoming_col_ids
+                    .retain(|id| catalog.collection_membership(&existing.id, id) != Some(false));
+                incoming_tag_ids
+                    .retain(|id| catalog.tag_membership(&existing.id, id) != Some(false));
                 let merged_cols = merge_sorted_unique(&existing.collection_ids, &incoming_col_ids);
                 if merged_cols != existing.collection_ids {
                     updated.collection_ids = merged_cols;
@@ -1033,17 +1026,131 @@ mod tests {
     #[test]
     fn parses_zotero_prefs_js_cleanly() {
         let content = r#"
-user_pref("extensions.zotero.dataDir", "/home/kuang/Zotero");
+user_pref("extensions.zotero.dataDir", "/home/researcher/Zotero");
 user_pref("extensions.zotero.useDataDir", true);
-user_pref("extensions.zotero.baseAttachmentPath", "/home/kuang/Papers\\PDFs");
+user_pref("extensions.zotero.baseAttachmentPath", "/home/researcher/Papers\\PDFs");
 "#;
         let parsed = parse_zotero_prefs_js(content);
-        assert_eq!(parsed.data_dir.as_deref(), Some("/home/kuang/Zotero"));
+        assert_eq!(parsed.data_dir.as_deref(), Some("/home/researcher/Zotero"));
         assert_eq!(parsed.use_data_dir, Some(true));
         assert_eq!(
             parsed.base_attachment_path.as_deref(),
-            Some("/home/kuang/Papers\\PDFs")
+            Some("/home/researcher/Papers\\PDFs")
         );
+    }
+
+    #[test]
+    fn zotero_keeps_paste_removals_across_sync_restart_and_metadata_updates() {
+        let dir = tempdir().unwrap();
+        let zdir = dir.path().join("zotero");
+        fs::create_dir_all(&zdir).unwrap();
+        let db = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT, parentCollectionID INTEGER);
+            CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+            CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+            CREATE TABLE collectionItems (collectionID INTEGER, itemID INTEGER);
+            CREATE TABLE itemTags (itemID INTEGER, tagID INTEGER);
+            INSERT INTO collections VALUES (1, '人形', NULL), (2, 'VLM', NULL),
+                (3, 'Empty', NULL), (4, 'Child', 3), (5, 'Empty', 2);
+            INSERT INTO tags VALUES (10, 'Detach'), (11, 'Remove');
+            INSERT INTO itemTypes VALUES (1, 'journalArticle');
+            INSERT INTO items VALUES (100, 1, 'PAPER001'), (101, 1, 'PAPER002');
+            INSERT INTO collectionItems VALUES (1, 100), (1, 101);
+            INSERT INTO itemTags VALUES (100, 10), (101, 10), (100, 11);
+            "#,
+        )
+        .unwrap();
+        let desktop_path = dir.path().join("desktop");
+        let desktop = PasteVault::open(&desktop_path).unwrap();
+        let import =
+            |vault: &PasteVault| import_zotero_data_dir_with_base(vault, &zdir, None).unwrap();
+        import(&desktop);
+        let mut items = desktop.list_all_items().unwrap();
+        items.sort_by_key(|i| i.title.clone());
+        let original = &items[0];
+        let id = &original.id;
+        let humanoid = &original.collection_ids[0];
+        let tree = desktop.get_collection_tree().unwrap();
+        let root_id = |name| {
+            tree.iter()
+                .find(|c| c.collection.name == name)
+                .unwrap()
+                .collection
+                .id
+                .clone()
+        };
+        let vlm = root_id("VLM");
+        let tags = desktop.list_tags();
+        let detach = &tags[0].id;
+        let remove = &tags[1].id;
+
+        // Send the desktop snapshot to another device, then merge only its edits.
+        let tablet = PasteVault::open(dir.path().join("tablet")).unwrap();
+        tablet
+            .import_catalog_bytes(&desktop.export_catalog_snapshot().unwrap())
+            .unwrap();
+        let before = tablet.catalog_vv_bytes();
+        tablet.set_item_collection(id, &vlm, true).unwrap();
+        tablet.set_item_collection(id, humanoid, false).unwrap();
+        tablet.set_item_tag(id, detach, false).unwrap();
+        tablet.set_item_tag(id, remove, false).unwrap();
+        tablet.delete_tag(remove).unwrap();
+        tablet.delete_collection(&root_id("Empty")).unwrap();
+        let delta = tablet.export_catalog_delta_since(&before).unwrap().unwrap();
+        desktop.import_catalog_bytes(&delta).unwrap();
+        drop(desktop);
+
+        let desktop = PasteVault::open(&desktop_path).unwrap();
+        let unchanged = desktop.catalog_vv_bytes();
+        let summary = import(&desktop);
+        assert_eq!(summary.items_updated, 0);
+        assert_eq!(summary.tags_imported, 0);
+        assert_eq!(summary.collections_imported, 0);
+        assert_eq!(desktop.catalog_vv_bytes(), unchanged);
+        let remaining = desktop.get_collection_tree().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(
+            remaining
+                .iter()
+                .find(|c| c.collection.id == vlm)
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        assert_eq!(desktop.list_tags().len(), 1);
+        let paper = desktop.get_item(id).unwrap().unwrap();
+        assert_eq!(paper.collection_ids, [vlm.clone()]);
+        assert!(paper.tag_ids.is_empty());
+        let other = desktop.get_item(&items[1].id).unwrap().unwrap();
+        assert_eq!(&other.collection_ids, &items[1].collection_ids);
+        assert_eq!(&other.tag_ids, &items[1].tag_ids);
+
+        // A stale metadata form must not silently undo an explicit removal.
+        desktop.upsert_item(original.clone()).unwrap();
+        let paper = desktop.get_item(id).unwrap().unwrap();
+        assert_eq!(paper.collection_ids, [vlm]);
+        assert!(paper.tag_ids.is_empty());
+        // New source relationships and deliberate re-attachment still work.
+        db.execute_batch(
+            "INSERT INTO tags VALUES (12, 'New'); INSERT INTO itemTags VALUES (100, 12);
+                          INSERT INTO collectionItems VALUES (5, 100);",
+        )
+        .unwrap();
+        assert_eq!(import(&desktop).items_updated, 1);
+        let paper = desktop.get_item(id).unwrap().unwrap();
+        assert_eq!(paper.collection_ids.len(), 2);
+        assert!(!paper.collection_ids.contains(humanoid));
+        assert_eq!(paper.tag_ids.len(), 1);
+        desktop.set_item_collection(id, humanoid, true).unwrap();
+        desktop.set_item_tag(id, detach, true).unwrap();
+        assert_eq!(import(&desktop).items_updated, 0);
+        let paper = desktop.get_item(id).unwrap().unwrap();
+        assert!(paper.collection_ids.contains(humanoid));
+        assert!(paper.tag_ids.contains(detach));
     }
 
     #[test]

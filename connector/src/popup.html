@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="popup.css">
+  <title>Paste Connector</title>
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img width="28" height="28" src="icons/48.png" alt="">
+    <strong>Paste</strong>
+    <span id="source">浏览器扩展</span>
+  </header>
+  <main>
+    <form id="pair" hidden>
+      <h1>连接桌面端</h1>
+      <p>在 Paste 的「新建 / 导入条目」菜单中打开「浏览器扩展」，生成配对码。</p>
+      <label for="code">一次性配对码</label>
+      <div class="row">
+        <input id="code" inputmode="numeric" autocomplete="off" maxlength="8" required pattern="[0-9]{8}" placeholder="8 位数字">
+        <button class="primary" id="pairButton">配对并导入</button>
+      </div>
+    </form>
+    <div id="progress" role="status"><i></i>正在保存至 Paste…</div>
+    <section id="permission" hidden>
+      <h1>读取在线 PDF</h1>
+      <p>Firefox 需要此站点的访问权限才能下载 PDF。你也可以只保存题录和链接。</p>
+      <div class="row">
+        <button id="grant" class="primary">允许此站点并导入</button>
+        <button id="metadata">只存题录</button>
+      </div>
+    </section>
+    <section id="saved" hidden>
+      <div id="outcome" role="status"></div>
+      <h1 id="title"></h1>
+      <p id="warning" hidden></p>
+      <div class="row heading"><strong>分类</strong><span id="reason"></span></div>
+      <button id="folder" aria-expanded="false" aria-controls="chooser">
+        <svg viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v11H3z"/></svg>
+        <span id="folderName"></span>
+        <svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
+      </button>
+      <div id="chooser" hidden>
+        <input id="query" type="search" placeholder="查找已有分类" aria-label="查找已有分类" autocomplete="off">
+        <div id="choices"></div>
+      </div>
+    </section>
+    <div id="error" role="alert" hidden></div>
+    <button id="retry" hidden>重试</button>
+  </main>
+  <footer>
+    <label><input type="checkbox" id="classify" checked><span id="autoLabel">自动分类</span></label>
+    <button class="text" id="disconnect" hidden>解除配对</button>
+  </footer>
+</body>
+</html>

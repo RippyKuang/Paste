@@ -33,7 +33,8 @@ enum ReadingStatus {
   unread,
   reading,
   read,
-  reproducing;
+  reproducing,
+  reproduced;
 
   String get wireValue => name;
 
@@ -42,6 +43,7 @@ enum ReadingStatus {
     ReadingStatus.reading => '精读中',
     ReadingStatus.read => '已读',
     ReadingStatus.reproducing => '复现中',
+    ReadingStatus.reproduced => '已复现',
   };
 
   static ReadingStatus fromWire(String? raw) {
@@ -152,9 +154,12 @@ class LiteratureItem {
     String? title,
     List<Author>? authors,
     int? year,
+    bool clearYear = false,
     String? venue,
     String? doi,
+    bool clearDoi = false,
     String? arxivId,
+    bool clearArxivId = false,
     String? abstractText,
     String? url,
     ReadingStatus? readingStatus,
@@ -175,10 +180,10 @@ class LiteratureItem {
       itemType: itemType ?? this.itemType,
       title: title ?? this.title,
       authors: authors ?? this.authors,
-      year: year ?? this.year,
+      year: clearYear ? null : year ?? this.year,
       venue: venue ?? this.venue,
-      doi: doi ?? this.doi,
-      arxivId: arxivId ?? this.arxivId,
+      doi: clearDoi ? null : doi ?? this.doi,
+      arxivId: clearArxivId ? null : arxivId ?? this.arxivId,
       abstractText: abstractText ?? this.abstractText,
       url: url ?? this.url,
       readingStatus: readingStatus ?? this.readingStatus,
@@ -407,6 +412,25 @@ class SmartFilterModel {
     'query': query.toJson(),
     'sortOrder': sortOrder,
   };
+}
+
+/// PDF references are inferred locally and are independent of editable links.
+class CitationBatch {
+  CitationBatch.fromJson(Map<String, dynamic> json)
+    : pending = (json['pending'] as List).cast<String>().toSet(),
+      noReferences = (json['noReferences'] as List).cast<String>().toSet(),
+      edges = [
+        for (final edge in json['edges'] as List)
+          (
+            source: edge['sourceId'] as String,
+            target: edge['targetId'] as String,
+            via: edge['via'] as String,
+          ),
+      ];
+
+  final Set<String> pending;
+  final Set<String> noReferences;
+  final List<({String source, String target, String via})> edges;
 }
 
 class DocLinkModel {

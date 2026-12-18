@@ -8,6 +8,7 @@ paste_model = { path = "../paste_model" }
 paste_store = { path = "../paste_store" }
 hayagriva = "0.10"
 lopdf = "0.36"
+roxmltree = "0.21"
 rusqlite.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regex.workspace = true

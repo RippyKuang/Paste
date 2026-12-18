@@ -6,13 +6,17 @@ use paste_model::{
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+pub mod citations;
 
 /// Materialized local SQLite + FTS5 projection cache.
 /// Never synced directly to cloud; deterministically rebuilt from CRDT state.
 pub struct IndexDb {
     conn: Connection,
+    citation_catalog: Arc<OnceLock<citations::Catalog>>,
     // Only edited documents need a map from original PDF to visible page numbers.
-    pdf_positions: HashMap<String, HashMap<u32, u32>>,
+    pdf_positions: HashMap<String, HashMap<u32, Vec<u32>>>,
 }
 
 impl IndexDb {
@@ -20,7 +24,11 @@ impl IndexDb {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let db = Self { conn, pdf_positions: HashMap::new() };
+        let db = Self {
+            conn,
+            citation_catalog: Default::default(),
+            pdf_positions: HashMap::new(),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -62,6 +70,9 @@ impl IndexDb {
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 deleted INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE INDEX IF NOT EXISTS idx_items_pdf_sha ON items(pdf_sha256)
+                WHERE pdf_sha256 IS NOT NULL;
 
             CREATE TABLE IF NOT EXISTS collection_items (
                 collection_id TEXT NOT NULL,
@@ -120,6 +131,12 @@ impl IndexDb {
                 PRIMARY KEY (item_id, page_index)
             );
 
+            -- Immutable PDF content is reusable when the library's metadata changes.
+            CREATE TABLE IF NOT EXISTS pdf_bibliographies (
+                sha256 TEXT PRIMARY KEY,
+                body TEXT NOT NULL
+            );
+
             -- FTS5 virtual tables (trigram supports seamless Chinese + English substring matching)
             CREATE VIRTUAL TABLE IF NOT EXISTS fts_library USING fts5(
                 item_id UNINDEXED,
@@ -145,6 +162,12 @@ impl IndexDb {
                 page_index UNINDEXED,
                 text_content,
                 tokenize='trigram'
+            );
+
+            -- Device-local reading order. This survives rebuilding the catalog.
+            CREATE TABLE IF NOT EXISTS recent_reads (
+                visit INTEGER PRIMARY KEY,
+                item_id TEXT NOT NULL UNIQUE
             );
 
             -- Local-only multi-device sync watermarks & remote caches (never synced remotely)
@@ -336,8 +359,36 @@ impl IndexDb {
             }
         }
 
+        // Keep visits for items in the trash, but forget permanently removed IDs.
+        tx.execute("DELETE FROM recent_reads WHERE item_id NOT IN (SELECT id FROM items)", [])?;
+        tx.execute(
+            "DELETE FROM pdf_bibliographies WHERE sha256 NOT IN
+             (SELECT pdf_sha256 FROM items WHERE pdf_sha256 IS NOT NULL)",
+            [],
+        )?;
         tx.commit()?;
+        self.citation_catalog = Default::default();
         Ok(())
+    }
+
+    pub fn record_read(&self, item_id: &str) -> Result<()> {
+        // SQLite assigns a new integer key even for two visits in the same
+        // millisecond. Revisiting an item moves its single entry to the front.
+        self.conn.execute(
+            "INSERT OR REPLACE INTO recent_reads(item_id)
+             SELECT id FROM items WHERE id = ?1 AND deleted = 0",
+            [item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_item_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.item_id FROM recent_reads r JOIN items i ON i.id = r.item_id
+             WHERE i.deleted = 0 ORDER BY r.visit DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn reindex_canvas(&mut self, state: &CanvasState) -> Result<()> {
@@ -345,10 +396,12 @@ impl IndexDb {
         if state.pages.is_empty() {
             self.pdf_positions.remove(&state.item_id);
         } else {
-            let positions = state.pages.iter().enumerate()
-                .filter(|(_, page)| !page.is_blank)
-                .map(|(i, page)| (page.source_index, i as u32))
-                .collect();
+            let mut positions = HashMap::<u32, Vec<u32>>::new();
+            for (i, page) in state.pages.iter().enumerate() {
+                if !page.is_blank {
+                    positions.entry(page.source_index).or_default().push(i as u32);
+                }
+            }
             self.pdf_positions.insert(state.item_id.clone(), positions);
         }
         Ok(())
@@ -560,10 +613,12 @@ impl IndexDb {
         }
 
         // 5. Fetch base items matching scalar criteria
+        // Standalone notes have a default value in reading_status, but no reading status in the UI.
         let mut stmt = self.conn.prepare(
-            "SELECT id, reading_status, starred, year FROM items WHERE deleted = 0 ORDER BY updated_at DESC",
+            "SELECT id, reading_status, starred, year FROM items
+             WHERE deleted = 0 AND (?1 OR item_type != 'note') ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([filter.statuses.is_empty()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -667,22 +722,24 @@ impl IndexDb {
                 let Some(r) = rows.next()? else { break };
                 let item_id = r.get::<_, String>(0)?;
                 let source = r.get::<_, u32>(1)?;
-                let page_index = match self.pdf_positions.get(&item_id) {
+                let indices = match self.pdf_positions.get(&item_id) {
                     Some(map) => match map.get(&source) {
-                        Some(index) => *index,
+                        Some(indices) => indices.as_slice(),
                         None => continue, // Deleted pages must not consume the search limit.
                     },
-                    None => source,
+                    None => std::slice::from_ref(&source),
                 };
-                hits.push(SearchHit {
-                    item_id,
-                    source: "pdf".into(),
-                    block_id: None,
-                    page_index: Some(page_index),
-                    snippet: r.get(2)?,
-                    score: -r.get::<_, f64>(3)?,
-                });
-                remaining -= 1;
+                for &page_index in indices.iter().take(remaining) {
+                    hits.push(SearchHit {
+                        item_id: item_id.clone(),
+                        source: "pdf".into(),
+                        block_id: None,
+                        page_index: Some(page_index),
+                        snippet: r.get(2)?,
+                        score: -r.get::<_, f64>(3)?,
+                    });
+                    remaining -= 1;
+                }
             }
         } else {
             // Short 1–2 char fallback (e.g. "RL", "公式", "扩散")

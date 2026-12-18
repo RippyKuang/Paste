@@ -1,4 +1,5 @@
 use crate::config::GoogleAuthTokens;
+use crate::google_http::{self, check_status, network_error};
 use crate::oauth::{percent_encode, refresh_access_token};
 use crate::transport::{RemoteEntry, SyncTransport};
 use anyhow::{Result, anyhow};
@@ -67,10 +68,7 @@ impl GoogleDriveTransport {
         client_secret: Option<String>,
         tokens: GoogleAuthTokens,
     ) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .user_agent("PasteAcademicReader/0.2")
-            .build()?;
+        let http = google_http::client(DRIVE_API_BASE, Duration::from_secs(60))?;
         Ok(Self {
             vault,
             root_folder_name: if root_folder_name.trim().is_empty() {
@@ -123,13 +121,9 @@ impl GoogleDriveTransport {
             "{DRIVE_API_BASE}/files?q={}&fields=files(id,name,mimeType,size)&pageSize=10&spaces=drive",
             percent_encode(&q)
         );
-        let resp = self.http.get(&url).bearer_auth(&token).send()?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(anyhow!("Google Drive files.list failed ({status}): {body}"));
-        }
-        let parsed: DriveListResp = resp.json()?;
+        let resp = google_http::get(&self.http, &url, &token)?;
+        check_status(resp.status())?;
+        let parsed: DriveListResp = resp.json().map_err(network_error)?;
         Ok(parsed.files.into_iter().next())
     }
 
@@ -145,15 +139,10 @@ impl GoogleDriveTransport {
             .post(format!("{DRIVE_API_BASE}/files?fields=id,name"))
             .bearer_auth(&token)
             .json(&body)
-            .send()?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(anyhow!(
-                "Google Drive create folder '{name}' failed ({status}): {text}"
-            ));
-        }
-        let created: DriveFileObj = resp.json()?;
+            .send()
+            .map_err(network_error)?;
+        check_status(resp.status())?;
+        let created: DriveFileObj = resp.json().map_err(network_error)?;
         Ok(created.id)
     }
 
@@ -254,14 +243,9 @@ impl GoogleDriveTransport {
                 format!("multipart/related; boundary={boundary}"),
             )
             .body(payload)
-            .send()?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(anyhow!(
-                "Google Drive upload '{name}' failed ({status}): {text}"
-            ));
-        }
+            .send()
+            .map_err(network_error)?;
+        check_status(resp.status())?;
         Ok(())
     }
 
@@ -275,14 +259,9 @@ impl GoogleDriveTransport {
             .bearer_auth(&token)
             .header("Content-Type", mime)
             .body(bytes.to_vec())
-            .send()?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(anyhow!(
-                "Google Drive patch '{file_id}' failed ({status}): {text}"
-            ));
-        }
+            .send()
+            .map_err(network_error)?;
+        check_status(resp.status())?;
         Ok(())
     }
 }
@@ -307,17 +286,13 @@ impl SyncTransport for GoogleDriveTransport {
                 url.push_str("&pageToken=");
                 url.push_str(&percent_encode(pt));
             }
-            let resp = self.http.get(&url).bearer_auth(&token).send()?;
+            let resp = google_http::get(&self.http, &url, &token)?;
             if resp.status().as_u16() == 404 {
                 let _ = self.vault.with_index(|idx| idx.remove_drive_folder_id(norm));
                 return Ok(Vec::new());
             }
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().unwrap_or_default();
-                return Err(anyhow!("Google Drive list '{norm}' failed ({status}): {body}"));
-            }
-            let parsed: DriveListResp = resp.json()?;
+            check_status(resp.status())?;
+            let parsed: DriveListResp = resp.json().map_err(network_error)?;
             for f in parsed.files {
                 let rel_path = if norm.is_empty() {
                     f.name.clone()
@@ -349,22 +324,13 @@ impl SyncTransport for GoogleDriveTransport {
             return Ok(None);
         };
         let token = self.access_token()?;
-        let resp = self
-            .http
-            .get(format!("{DRIVE_API_BASE}/files/{}?alt=media", file.id))
-            .bearer_auth(&token)
-            .send()?;
+        let url = format!("{DRIVE_API_BASE}/files/{}?alt=media", file.id);
+        let resp = google_http::get(&self.http, &url, &token)?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(anyhow!(
-                "Google Drive download '{rel_path}' failed ({status}): {text}"
-            ));
-        }
-        Ok(Some(resp.bytes()?.to_vec()))
+        check_status(resp.status())?;
+        Ok(Some(resp.bytes().map_err(network_error)?.to_vec()))
     }
 
     fn put_immutable_file(&self, rel_path: &str, bytes: &[u8], mime: &str) -> Result<bool> {
@@ -400,26 +366,25 @@ impl SyncTransport for GoogleDriveTransport {
             return Ok(());
         };
         let token = self.access_token()?;
-        let _ = self
+        let resp = self
             .http
             .delete(format!("{DRIVE_API_BASE}/files/{}", file.id))
             .bearer_auth(&token)
-            .send()?;
-        Ok(())
+            .send()
+            .map_err(network_error)?;
+        if resp.status().as_u16() == 404 {
+            return Ok(());
+        }
+        check_status(resp.status())
     }
 
     fn poll_changes_cursor(&self, prev_cursor: Option<&str>) -> Result<(bool, Option<String>)> {
         let token = self.access_token()?;
         let Some(cursor) = prev_cursor.filter(|s| !s.trim().is_empty()) else {
-            let resp = self
-                .http
-                .get(format!("{DRIVE_API_BASE}/changes/startPageToken"))
-                .bearer_auth(&token)
-                .send()?;
-            if !resp.status().is_success() {
-                return Ok((true, None));
-            }
-            let parsed: StartPageTokenResp = resp.json()?;
+            let url = format!("{DRIVE_API_BASE}/changes/startPageToken");
+            let resp = google_http::get(&self.http, &url, &token)?;
+            check_status(resp.status())?;
+            let parsed: StartPageTokenResp = resp.json().map_err(network_error)?;
             return Ok((true, Some(parsed.start_page_token)));
         };
 
@@ -431,11 +396,13 @@ impl SyncTransport for GoogleDriveTransport {
                 "{DRIVE_API_BASE}/changes?pageToken={}&restrictToMyDrive=true&fields=nextPageToken,newStartPageToken,changes(fileId,removed)",
                 percent_encode(&page_token)
             );
-            let resp = self.http.get(&url).bearer_auth(&token).send()?;
-            if !resp.status().is_success() {
-                return Ok((true, None));
+            let resp = google_http::get(&self.http, &url, &token)?;
+            if matches!(resp.status().as_u16(), 400 | 410) {
+                // An expired cursor requires a full scan and a new baseline.
+                return self.poll_changes_cursor(None);
             }
-            let parsed: ChangesListResp = resp.json()?;
+            check_status(resp.status())?;
+            let parsed: ChangesListResp = resp.json().map_err(network_error)?;
             if !parsed.changes.is_empty() {
                 saw_changes = true;
             }

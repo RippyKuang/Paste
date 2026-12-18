@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +18,7 @@ import 'package:paste_app/ui/features/canvas/view_models/canvas_view_model.dart'
 import 'package:paste_app/ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'package:paste_app/ui/features/canvas/widgets/canvas_painters.dart';
 import 'package:paste_app/ui/features/canvas/widgets/canvas_toolbar.dart';
+import 'package:paste_app/ui/features/canvas/widgets/reader_sidebar.dart';
 import 'package:paste_app/ui/features/library/view_models/library_view_model.dart';
 import 'package:paste_app/ui/features/library/views/library_screen.dart';
 
@@ -68,10 +70,18 @@ void main() {
   }
 
   const item = LiteratureItem(id: 'touch', title: 'Input test', pageCount: 3);
-  Future<CanvasViewModel> openCanvas(WidgetTester tester, Size size) async {
+  Future<CanvasViewModel> openCanvas(
+    WidgetTester tester,
+    Size size, {
+    int pages = 3,
+    bool standalone = false,
+  }) async {
     resize(tester, size);
     final vm = CanvasViewModel(
-      item: item,
+      item: item.copyWith(
+        pageCount: pages,
+        itemType: standalone ? ItemType.note : ItemType.article,
+      ),
       pdfPath: null,
       repository: CanvasRepository(ffi: ffi),
       clipboardService: ClipboardImageService(),
@@ -133,6 +143,81 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     vm.dispose();
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final width in [390.0, 820.0, 1180.0]) {
+    testWidgets(
+      'Long press selects papers and notes, and manages tags at width $width',
+      (tester) async {
+        resize(tester, Size(width, 735));
+        final repo = LibraryRepository(ffi: ffi);
+        final vm = LibraryViewModel(repository: repo);
+        await repo.upsertItem(const LiteratureItem(id: 'p', title: 'Papers A'));
+        await repo.upsertItem(
+          const LiteratureItem(
+            id: 'n',
+            title: 'Notes B',
+            itemType: ItemType.note,
+          ),
+        );
+        await vm.createTag('FirstTag', '#457611');
+        await vm.createTag('SecondTag', '#566111');
+        final tag = vm.tags.firstWhere((t) => t.name == 'FirstTag');
+        await vm.toggleItemTag('p', tag.id, true);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: PasteTheme.light(),
+            home: Scaffold(
+              body: LibraryScreen(
+                viewModel: vm,
+                onOpenCanvas: (_, {int? initialPage}) =>
+                    fail('Unexpectedly opened a document'),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('select-p')), findsNothing);
+        await tester.longPress(find.text('Papers A'));
+        await tester.pumpAndSettle();
+        expect(vm.touchSelecting, isTrue);
+        expect(vm.selectedItem?.id, 'p');
+        expect(find.byKey(const ValueKey('select-p')), findsOneWidget);
+        expect(find.byKey(const ValueKey('select-n')), findsOneWidget);
+        await tap(tester, find.byKey(const ValueKey('select-n')));
+        expect(vm.selectedCount, 2);
+        await tap(tester, find.text('Papers A'));
+        expect(vm.selectedItem?.id, 'n');
+        await tap(tester, find.byTooltip('全选'));
+        expect(vm.selectedCount, 2);
+        await tap(tester, find.byTooltip('退出多选'));
+        expect(vm.touchSelecting, isFalse);
+        if (width < 1040) {
+          await tap(tester, find.byIcon(Icons.menu));
+        }
+        await tester.longPress(find.text('SecondTag').last);
+        await tester.pumpAndSettle();
+        expect(vm.selectedTagIds, isEmpty);
+        await tap(
+          tester,
+          find.ancestor(
+            of: find.byKey(ValueKey('tag-select-${tag.id}')),
+            matching: find.byType(ActionChip),
+          ),
+        );
+        await tap(tester, find.byTooltip('删除标签'));
+        await tap(tester, find.text('取消'));
+        expect(vm.tags, hasLength(2));
+        await tap(tester, find.byTooltip('删除标签'));
+        await tap(tester, find.text('删除标签'));
+        expect(vm.tags, isEmpty);
+        expect(vm.items, hasLength(2));
+        expect(vm.findItemById('p')!.tagIds, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+        vm.dispose();
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
 
   testWidgets(
     'Stylus pressure appears on the live overlay before lifting the pen',
@@ -566,6 +651,467 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
     expect(vm.tool, CanvasTool.placeNote);
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  final thumb = find.byKey(const ValueKey('reader-scroll-thumb'));
+  Rect viewport(WidgetTester tester) => tester.getRect(
+    find.byWidgetPredicate(
+      (w) => w is CustomPaint && w.painter is SpatialPaperAndInkPainter,
+    ),
+  );
+
+  testWidgets(
+    'Standalone scrollbar tracks the infinite sheet and switches to finite pages',
+    (tester) async {
+      final vm = await openCanvas(
+        tester,
+        const Size(950, 760),
+        standalone: true,
+      );
+      final view = viewport(tester);
+      expect(vm.layout.activeSheet, 0);
+      expect(thumb, findsOneWidget);
+      final origin = vm.pan;
+      await tester.drag(thumb, const Offset(0, 135));
+      await tester.pumpAndSettle();
+      expect(vm.pan.dy, lessThan(origin.dy));
+      expect(vm.pan.dx, origin.dx);
+      expect(vm.canvas.strokes, isEmpty);
+      vm.panBy(const Offset(0, -3600), view.size);
+      await tester.pumpAndSettle();
+      expect(tester.getBottomRight(thumb).dy, closeTo(view.bottom - 5, .01));
+      await tester.drag(thumb, Offset(0, -view.height));
+      await tester.pumpAndSettle();
+      expect(vm.pan.dy, greaterThan(0));
+      await vm.editPage(
+        vm.layout.pages.first,
+        PageAction.insertAfter,
+        view.size,
+      );
+      await tester.pumpAndSettle();
+      expect(vm.layout.activeSheet, 1);
+      expect(tester.getCenter(thumb).dy, closeTo(view.center.dy, 1));
+      await vm.updateSheetConfig(
+        vm.canvas.sheetConfig.copyWith(sizeMode: CanvasSizeMode.customSize),
+      );
+      await tester.pumpAndSettle();
+      expect(vm.layout.activeSheet, isNull);
+      await tester.drag(thumb, Offset(0, view.height));
+      await tester.pumpAndSettle();
+      expect(vm.currentVisiblePage(view.size), 1);
+      expect(vm.canvas.strokes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.android,
+    }),
+  );
+
+  testWidgets(
+    'Reader scrollbar fades, grows on hover and tracks the camera during a long drag',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1200, 830), pages: 120);
+      final view = viewport(tester);
+      expect(tester.getSize(thumb), const Size(3, 36));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(thumb.hitTestable(), findsNothing);
+
+      final mouse = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer(location: view.center);
+      await mouse.moveBy(const Offset(0, 5));
+      await tester.pumpAndSettle();
+      expect(thumb.hitTestable(), findsOneWidget);
+      expect(tester.getSize(thumb).width, 3);
+      await mouse.moveTo(tester.getCenter(thumb));
+      await tester.pumpAndSettle();
+      expect(tester.getSize(thumb).width, 6);
+
+      final x = vm.pan.dx;
+      final zoom = vm.zoom;
+      await mouse.down(tester.getCenter(thumb));
+      await mouse.moveTo(Offset(view.right - 10, view.center.dy));
+      await tester.pumpAndSettle();
+      expect(vm.currentVisiblePage(view.size), inInclusiveRange(59, 60));
+      expect(tester.getCenter(thumb).dy, closeTo(view.center.dy, 1));
+      await mouse.moveTo(view.bottomRight - const Offset(100, 2));
+      await tester.pump(const Duration(seconds: 2));
+      expect(vm.currentVisiblePage(view.size), 119);
+      expect(tester.getBottomRight(thumb).dy, closeTo(view.bottom - 5, .01));
+      expect(tester.getSize(thumb).width, 6);
+      await mouse.moveTo(view.topRight + const Offset(-80, 1));
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(vm.currentVisiblePage(view.size), 0);
+      expect(vm.pan.dx, x);
+      expect(vm.zoom, zoom);
+      expect(vm.canvas.strokes, isEmpty);
+      expect(tester.getSize(thumb).width, 3);
+
+      // Desktop scroll within a page doesn't rebuild the toolbar.
+      final before = tester.getTopLeft(thumb);
+      vm.panBy(const Offset(0, -120), view.size);
+      await tester.pump();
+      expect(tester.getTopLeft(thumb).dy, greaterThan(before.dy));
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'A finger can scrub a long paper without drawing, including after the thumb fades',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(390, 760), pages: 90);
+      final view = viewport(tester);
+      vm.setTool(CanvasTool.pen);
+      vm.setFingerAction(FingerAction.useTool);
+      await tester.pumpAndSettle();
+      final start = tester.getCenter(thumb) - const Offset(22, 0);
+      final touch = await tester.startGesture(start);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(thumb), const Size(6, 44));
+      await touch.moveTo(view.bottomRight - const Offset(30, 1));
+      await touch.up();
+      await tester.pumpAndSettle();
+      expect(vm.currentVisiblePage(view.size), 89);
+      expect(vm.canvas.strokes, isEmpty);
+      expect(tester.getSize(thumb).width, 3);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(thumb.hitTestable(), findsNothing);
+      vm.setTool(CanvasTool.panSelect);
+      await tester.tapAt(view.center);
+      await tester.pumpAndSettle();
+      expect(thumb.hitTestable(), findsOneWidget);
+      await tester.drag(thumb, Offset(0, -view.height));
+      await tester.pumpAndSettle();
+      expect(vm.currentVisiblePage(view.size), 0);
+      vm.setFingerAction(FingerAction.erase);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets('Reader scrollbar disappears when the whole paper fits', (
+    tester,
+  ) async {
+    final vm = await openCanvas(tester, const Size(1100, 850), pages: 1);
+    final size = viewport(tester).size;
+    vm.zoomAt(Offset.zero, .2, size);
+    await tester.pumpAndSettle();
+    expect(thumb, findsNothing);
+    vm.zoomAt(Offset.zero, 10, size);
+    await tester.pumpAndSettle();
+    expect(thumb, findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'Wheel velocity stays smooth across missed frames and overlapping notches',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1280, 760));
+      final display = tester.view.display;
+      addTearDown(display.resetRefreshRate);
+      display.refreshRate = 60;
+      const notch = PointerScrollEvent(
+        position: Offset(400, 300),
+        scrollDelta: Offset(0, 53),
+      );
+      const frame = Duration(microseconds: 16667);
+      final start = vm.pan.dy;
+      // At one notch every four frames the steps should blend together.
+      // Simulate a missed vsync right in the middle of the burst.
+      for (var i = 0; i < 32; i++) {
+        if (i % 4 == 0) await tester.sendEventToBinding(notch);
+        final before = vm.pan.dy;
+        await tester.pump(i == 17 ? frame * 2 : frame);
+        if (i >= 10) {
+          expect(before - vm.pan.dy, inInclusiveRange(20, 45));
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(start - vm.pan.dy, closeTo(8 * 120, .001));
+
+      display.refreshRate = 120;
+      final before = vm.pan.dy;
+      await tester.sendEventToBinding(notch);
+      await tester.pump();
+      expect(before - vm.pan.dy, inExclusiveRange(0, 2));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(before - vm.pan.dy, closeTo(120, .001));
+
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pump();
+      final reduced = vm.pan.dy;
+      await tester.sendEventToBinding(notch);
+      await tester.pump();
+      expect(reduced - vm.pan.dy, closeTo(120, .001));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 200));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'Wheel bursts advance once per frame without reversing or losing distance',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1280, 760));
+      const position = Offset(400, 300);
+      Future<void> wheel(double dy, {double dx = 0}) =>
+          tester.sendEventToBinding(
+            PointerScrollEvent(position: position, scrollDelta: Offset(dx, dy)),
+          );
+
+      final start = vm.pan;
+      await wheel(53);
+      await tester.pump();
+      final firstStep = start.dy - vm.pan.dy;
+      expect(firstStep, inExclusiveRange(0, 8));
+      // A single notch should accelerate and decelerate across several
+      // frames, without jumping most of the distance on the first frame.
+      final steps = [firstStep];
+      for (var i = 0; i < 12; i++) {
+        final before = vm.pan.dy;
+        await tester.pump(const Duration(microseconds: 16667));
+        steps.add(before - vm.pan.dy);
+      }
+      expect(steps, everyElement(inInclusiveRange(0, 20)));
+      expect(steps[5], greaterThan(steps.first));
+      expect(steps[5], greaterThan(steps[9]));
+      expect(steps.where((d) => d > 0).length, greaterThanOrEqualTo(10));
+      expect(steps.last, 0);
+      final fullStep = start.dy - vm.pan.dy;
+      expect(fullStep, closeTo(120, .001));
+
+      var events = 1;
+      for (var i = 0; i < 16; i++) {
+        final before = vm.pan;
+        for (var n = 0; n < i % 4 + 1; n++) {
+          await wheel(53);
+          events++;
+        }
+        expect(vm.pan, before);
+        await tester.pump(Duration(milliseconds: i.isEven ? 8 : 16));
+        expect(vm.pan.dy, lessThan(before.dy));
+      }
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(vm.pan.dy, closeTo(start.dy - fullStep * events, .001));
+      expect(vm.pan.dx, start.dx);
+      final end = vm.pan;
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(vm.pan, end);
+
+      await wheel(53);
+      await tester.pump();
+      final turningPoint = vm.pan.dy;
+      await wheel(-53);
+      await tester.pump(const Duration(milliseconds: 8));
+      expect(vm.pan.dy, greaterThan(turningPoint));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(vm.pan.dy, closeTo(turningPoint + fullStep, .001));
+
+      final precise = vm.pan;
+      await wheel(2.5, dx: 1.5);
+      await tester.pump();
+      expect(vm.pan, precise - const Offset(1.5, 2.5));
+      await wheel(53);
+      await tester.pump();
+      final zoom = vm.zoom;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await wheel(-53);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(vm.zoom, greaterThan(zoom));
+      final afterZoom = vm.pan;
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(vm.pan, afterZoom);
+      await wheel(53);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 200));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'Desktop papers open and reopen with the same framing as Fit Canvas',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1280, 760));
+      final viewport = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SpatialPaperAndInkPainter,
+      );
+      final size = tester.getSize(viewport);
+      final initialZoom = vm.zoom;
+      final initialPan = vm.pan;
+      final sheet = vm.layout.pages.first.sheetWorldRect;
+      final left = vm.worldToScreen(sheet.x, sheet.y).dx;
+      final right = vm.worldToScreen(sheet.maxX, sheet.y).dx;
+      expect(left, greaterThanOrEqualTo(0));
+      expect(size.width - right, closeTo(left, .01));
+      await tap(tester, find.byTooltip('聚焦正文'));
+      expect(vm.zoom, greaterThan(initialZoom));
+      await tap(tester, find.byTooltip('显示全画布'));
+      expect(vm.zoom, initialZoom);
+      expect(vm.pan, initialPan);
+
+      await tap(tester, find.byTooltip('下一页'));
+      await tap(tester, find.byTooltip('聚焦正文'));
+      vm.reopenFromLibrary();
+      await tester.pumpAndSettle();
+      expect(vm.focusMode, isFalse);
+      expect(vm.zoom, initialZoom);
+      expect(vm.currentVisiblePage(size), 1);
+
+      // A search result can also reopen the paper in a narrow desktop window.
+      tester.view.physicalSize = const Size(580, 760);
+      await tester.pumpAndSettle();
+      vm.reopenFromLibrary(pageIndex: 2);
+      await tester.pumpAndSettle();
+      final narrow = tester.getSize(viewport);
+      expect(vm.currentVisiblePage(narrow), 2);
+      final zoom = vm.zoom;
+      final pan = vm.pan;
+      vm.fitCanvas(narrow);
+      expect(vm.zoom, zoom);
+      expect(vm.pan, pan);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 200));
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'Desktop maximize and live sidebar resizing fit the same frame as the toolbar',
+    (tester) async {
+      const small = Size(1280, 760);
+      const large = Size(2560, 1440);
+      final vm = await openCanvas(tester, small);
+      final canvas = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SpatialPaperAndInkPainter,
+      );
+      final sidebar = find.byType(ReaderSidebar);
+      void checkFit() {
+        final rect = tester.getRect(canvas);
+        final expectedInset =
+            vm.sidebarOpen &&
+                tester.widget<ReaderSidebar>(sidebar).onResize != null
+            ? tester.getRect(sidebar).right
+            : 0.0;
+        expect(rect.left, expectedInset);
+        expect(rect.right, tester.view.physicalSize.width);
+        final sheet = vm.layout.pages.first.sheetWorldRect;
+        final topLeft = vm.worldToScreen(sheet.x, sheet.y);
+        final bottomRight = vm.worldToScreen(sheet.maxX, sheet.maxY);
+        expect(topLeft.dx, closeTo(rect.width - bottomRight.dx, .001));
+        // Fit Canvas centers a short page on the navigation point.
+        expect(topLeft.dy, greaterThanOrEqualTo(20 - .001));
+        if (topLeft.dy > 20.001) {
+          expect(
+            (topLeft.dy + bottomRight.dy) / 2,
+            closeTo(rect.height * .35, .001),
+          );
+        }
+        expect(
+          vm.zoom,
+          closeTo(((rect.width - 56) / sheet.w).clamp(.25, 1.8), .001),
+        );
+        expect(
+          tester.widget<CanvasToolbar>(find.byType(CanvasToolbar)).viewportSize,
+          rect.size,
+        );
+        if (find.byTooltip('放大').evaluate().isNotEmpty) {
+          expect(find.text('${(vm.zoom * 100).round()}%'), findsOneWidget);
+        }
+      }
+
+      checkFit();
+      tester.view.physicalSize = large;
+      await tester.pump();
+      checkFit();
+      tester.view.physicalSize = small;
+      await tester.pump();
+      checkFit();
+      await tester.tap(find.byTooltip('打开侧边栏'));
+      await tester.pump();
+      checkFit();
+      final handle = find.byKey(const ValueKey('reader-sidebar-resize'));
+      final gesture = await tester.startGesture(tester.getCenter(handle));
+      for (var step = 0; step < 5; step++) {
+        await gesture.moveBy(const Offset(48, 0));
+        await tester.pump();
+        checkFit();
+      }
+      await gesture.up();
+      expect(tester.getSize(sidebar).width, greaterThan(400));
+      for (final window in [
+        const Size(780, 600),
+        const Size(580, 740),
+        large,
+        small,
+      ]) {
+        tester.view.physicalSize = window;
+        await tester.pump();
+        checkFit();
+      }
+      await tester.tap(find.byTooltip('关闭侧边栏'));
+      await tester.pump();
+      checkFit();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
+  testWidgets(
+    'Desktop resizing preserves the reading position, PDF focus and manual zoom',
+    (tester) async {
+      const small = Size(1120, 730);
+      const large = Size(2150, 1370);
+      final vm = await openCanvas(tester, small, pages: 15);
+      Size viewport() => tester.getSize(
+        find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is SpatialPaperAndInkPainter,
+        ),
+      );
+      Offset readingPoint() => vm.screenToWorld(
+        Offset(viewport().width * .5, viewport().height * .35),
+      );
+      vm.jumpToPage(6, viewport());
+      vm.panBy(const Offset(0, -150), viewport());
+      final anchor = readingPoint();
+      tester.view.physicalSize = large;
+      await tester.pump();
+      expect(vm.currentVisiblePage(viewport()), 6);
+      expect((readingPoint() - anchor).distance, lessThan(.001));
+      vm.fitPdfBody(viewport());
+      tester.view.physicalSize = small;
+      await tester.pump();
+      final pdf = vm.layout.pages[6].pdfWorldRect;
+      final topLeft = vm.worldToScreen(pdf.x, pdf.y);
+      expect(topLeft.dx, closeTo(48, .001));
+      expect(topLeft.dy, closeTo(20, .001));
+      expect(vm.focusMode, isTrue);
+      vm.zoomAt(const Offset(310, 180), 1.2, viewport());
+      final customZoom = vm.zoom;
+      final customAnchor = readingPoint();
+      tester.view.physicalSize = large;
+      await tester.pump();
+      expect(vm.zoom, customZoom);
+      expect((readingPoint() - customAnchor).distance, lessThan(.001));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
 
   testWidgets(
     'Desktop toolbar shares the tools and keeps zoom and paste controls',
