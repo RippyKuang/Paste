@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: ['build/**']
     tags: ['v*.*.*']
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Match release tag to app version
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(awk '/^version: / { print $2 }' app/pubspec.yaml)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
@@ -159,10 +160,10 @@ jobs:
           # The ARM64 library was already built before Gradle ran.
           ./scripts/build_android_apk.sh --no-pub
       - name: Package Android test build
-        if: matrix.platform == 'android' && github.event_name == 'workflow_dispatch'
+        if: matrix.platform == 'android' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'branch')
         run: ./scripts/package_android.sh
       - name: Sign and verify Android release
-        if: matrix.platform == 'android' && github.event_name == 'push'
+        if: matrix.platform == 'android' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}

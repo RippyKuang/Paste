@@ -4,6 +4,8 @@
 
 ## 先试跑构建
 
+也可以通过 SSH 推送到专用构建分支，例如 `git push origin HEAD:refs/heads/build/check-$(git rev-parse --short HEAD)`。该分支只运行测试和打包，Android 使用测试签名。推送 `main` 不会自动发布。
+
 在 [Actions → Release](https://github.com/RippyKuang/Paste/actions/workflows/release.yml) 选择 **Run workflow** 和待验证分支。手动运行会执行测试，生成可下载的工作流产物。Android 使用测试签名，流程会跳过正式签名和创建 Release。开发机上的验证命令见 [开发与测试](../README.md#开发与测试)。
 
 ## 验证 Windows x64
