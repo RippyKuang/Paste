@@ -107,6 +107,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            app/android/**/*.gradle.kts
+            app/android/gradle.properties
+            app/android/gradle/wrapper/gradle-wrapper.properties
+            app/pubspec.lock
       - name: Install Android toolchain
         if: matrix.platform == 'android'
         run: |
@@ -139,7 +145,19 @@ jobs:
           tar -czf dist/Paste-linux-x64.tar.gz --transform='s,^bundle,Paste,' -C "$release" bundle
       - name: Build Android ARM64
         if: matrix.platform == 'android'
-        run: ./scripts/build_android_apk.sh --rebuild-rust --no-pub
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/paste-android.log"
+          if ./scripts/build_android_apk.sh --rebuild-rust --no-pub 2>&1 | tee "$log"; then
+            exit 0
+          else
+            status=$?
+          fi
+          grep -Fq 'Received status code 429 from server' "$log" || exit "$status"
+          echo '::warning::Gradle dependency download rate limited. Retrying once in 120 seconds.'
+          sleep 120
+          # The ARM64 library was already built before Gradle ran.
+          ./scripts/build_android_apk.sh --no-pub
       - name: Package Android test build
         if: matrix.platform == 'android' && github.event_name == 'workflow_dispatch'
         run: ./scripts/package_android.sh
