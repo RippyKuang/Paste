@@ -226,6 +226,7 @@ jobs:
           echo "[下载安装与插件配对]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#下载安装)" >> "$notes"
           echo >> "$notes"
           echo "Paste 采用 [GPL-3.0-only]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/LICENSE)。[下载本版本的项目源码和构建脚本]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/Paste-source.tar.gz)" >> "$notes"
+          cp LICENSE dist/LICENSE
           cd dist
           apk=Paste-android-arm64.apk
           if [[ -s Paste-android-arm64-test.apk ]]; then
@@ -233,7 +234,7 @@ jobs:
             echo >> "$notes"
             echo '本次 Android APK 采用临时测试签名，可能无法覆盖安装。请在切换签名前备份文库。' >> "$notes"
           fi
-          files=(Paste-windows-x64.zip Paste-linux-x64.tar.gz "$apk" paste-connector-chrome.zip paste-connector-firefox.zip Paste-source.tar.gz)
+          files=(Paste-windows-x64.zip Paste-linux-x64.tar.gz "$apk" paste-connector-chrome.zip paste-connector-firefox.zip Paste-source.tar.gz LICENSE)
           for file in "${files[@]}"; do test -s "$file"; done
           unzip -tq Paste-windows-x64.zip
           sha256sum "${files[@]}" > SHA256SUMS

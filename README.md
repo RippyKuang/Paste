@@ -87,7 +87,7 @@
 
 **校验下载**　将同一版本的 `SHA256SUMS` 放在下载目录。在 Linux 上运行 `sha256sum --ignore-missing -c SHA256SUMS`，Windows 校验方法见下文。
 
-**获取源码**　`Paste-source.tar.gz` 包含对应版本的项目源码、依赖锁文件和构建脚本。未提供这个文件的版本可在同一发布页下载 `Source code`。
+**源码与许可证**　从 v1.1.1 起，发布页单独提供 `LICENSE` 和 `Paste-source.tar.gz`。源码包包含对应版本的项目源码、依赖锁文件和构建脚本。旧版源码可在对应发布页下载 `Source code`。
 
 ### 第一次使用
 
