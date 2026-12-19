@@ -5,6 +5,7 @@ import 'package:pdfrx/pdfrx.dart';
 import '../../../../domain/models/canvas_models.dart';
 import '../../../../domain/models/pdf_text.dart';
 import 'canvas_search.dart';
+import 'pdf_visual_references.dart';
 
 /// Coordinates are local to the original PDF page, independent of sheet order.
 class PdfReaderLink {
@@ -13,6 +14,7 @@ class PdfReaderLink {
     this.bounds, {
     this.number,
     this.authorYear,
+    this.visual,
     this.destination,
     this.url,
   });
@@ -20,6 +22,7 @@ class PdfReaderLink {
   final int source;
   ui.Rect bounds;
   final int? number;
+  final VisualKey? visual;
   final ({String author, String year})? authorYear;
   PdfDest? destination;
   final Uri? url;
@@ -28,8 +31,10 @@ class PdfReaderLink {
 typedef PdfLinkHit = ({int pageIndex, PdfReaderLink mark});
 
 class PdfLinkTarget {
-  PdfLinkTarget(this.source, this.number, this.text, this.lines) : point = null;
-  PdfLinkTarget.at(this.source, this.point)
+  PdfLinkTarget(this.source, this.number, this.text, this.lines)
+    : point = null,
+      visual = null;
+  PdfLinkTarget.at(this.source, this.point, {this.visual})
     : number = null,
       text = '',
       lines = const [];
@@ -38,6 +43,7 @@ class PdfLinkTarget {
   final String text;
   final List<RectPt> lines;
   final ui.Offset? point;
+  final PdfVisual? visual;
 
   // Fill the whole reference (including its hanging label), never the
   // space between the bottom of one column and the top of the next.
@@ -266,6 +272,7 @@ class PdfLinkIndex {
   final Future<PdfPageRawText?> Function(int) _read;
   final _marks = <int, List<PdfReaderLink>>{};
   final _entries = <int, Future<List<PdfLinkTarget>>>{};
+  final _visuals = <int, Future<List<PdfVisual>>>{};
   bool _disposed = false;
 
   void dispose() => _disposed = true;
@@ -315,6 +322,18 @@ class PdfLinkIndex {
         ),
       );
     }
+    final labels = <VisualMark>[];
+    for (final v in visualMarks(raw, page.width, page.height)) {
+      if (v.caption) {
+        labels.add(v);
+      } else {
+        marks.add(PdfReaderLink(source, v.bounds, visual: v.key));
+      }
+    }
+    _visuals.putIfAbsent(
+      source,
+      () => Future.value(PdfVisual.find(raw, page, labels)),
+    );
     try {
       // PDFium also detects printed web addresses without a URI annotation.
       final links = await page.loadLinks();
@@ -344,6 +363,11 @@ class PdfLinkIndex {
             continue;
           }
           var matched = false;
+          if (url != null) {
+            marks.removeWhere(
+              (m) => m.visual != null && m.bounds.overlaps(bounds),
+            );
+          }
           // Merge overlapping URI annotations and adjacent name/year link
           // boxes, but retain distinct targets for [1, 3] on the same line.
           for (final m in marks) {
@@ -360,6 +384,7 @@ class PdfLinkIndex {
                 m.destination == null &&
                 m.url == null &&
                 (bounds.inflate(1).contains(m.bounds.center) ||
+                    m.visual != null && m.bounds.overlaps(bounds) ||
                     m.authorYear != null && m.bounds.contains(bounds.center))) {
               m.destination = dest;
               matched = true;
@@ -384,6 +409,20 @@ class PdfLinkIndex {
         return pdfReferences(source, raw, _pages[source]!.height);
       });
 
+  Future<List<PdfVisual>> _targets(int source) =>
+      _visuals.putIfAbsent(source, () async {
+        final page = _pages[source];
+        if (page == null) return const <PdfVisual>[];
+        final raw = await _read(source);
+        if (raw == null || _disposed) return const <PdfVisual>[];
+        final labels = visualMarks(
+          raw,
+          page.width,
+          page.height,
+        ).where((v) => v.caption).toList();
+        return PdfVisual.find(raw, page, labels);
+      });
+
   Future<PdfLinkTarget?> resolve(
     PdfReaderLink mark, {
     bool Function()? cancelled,
@@ -403,6 +442,12 @@ class PdfLinkIndex {
       final targetPage = _pages[source];
       if (targetPage == null) return null;
       final point = _destinationPoint(dest, targetPage);
+      if (mark.visual case final key?) {
+        final targets = await _targets(source);
+        if (_disposed || cancelled?.call() == true) return null;
+        final visual = targets.where((v) => v.key == key).firstOrNull;
+        return PdfLinkTarget.at(source, point, visual: visual);
+      }
       final refs = await _references(source);
       if (_disposed || cancelled?.call() == true) return null;
       if (mark.number != null) {
@@ -424,6 +469,23 @@ class PdfLinkIndex {
       // Sections, figures, equations and links on scanned pages still have
       // a usable destination even if there is no bibliography text.
       return PdfLinkTarget.at(source, point);
+    }
+    // For PDFs without annotations, look on the same page and then nearby
+    // pages in this document only. Retain labels, not full pages of text.
+    if (mark.visual case final key?) {
+      for (int d = 0; d < end - first; d++) {
+        for (final i in [mark.source + d, if (d > 0) mark.source - d]) {
+          if (i < first || i >= end) continue;
+          if (_disposed || cancelled?.call() == true) return null;
+          final targets = await _targets(i);
+          if (_disposed || cancelled?.call() == true) return null;
+          final visual = targets.where((v) => v.key == key).firstOrNull;
+          if (visual != null) {
+            return PdfLinkTarget.at(i, visual.label.center, visual: visual);
+          }
+        }
+      }
+      return null;
     }
     final key = mark.authorYear;
     if (mark.number == null && key == null) return null;

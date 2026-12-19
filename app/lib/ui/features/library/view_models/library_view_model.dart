@@ -34,6 +34,13 @@ class LibraryViewModel extends ChangeNotifier {
 
   final LibraryRepository _repo;
   final LibraryCitations citations;
+  // Share one manual edge list across graph roots. getItemLinks scans that
+  // same list, so requesting it separately for every neighbor is quadratic.
+  Future<List<DocLinkModel>>? _graphLinks;
+  Future<List<DocLinkModel>> graphLinks({bool refresh = false}) {
+    if (refresh) _graphLinks = null;
+    return _graphLinks ??= _repo.listDocLinks();
+  }
   final ValueChanged<List<LiteratureItem>>? onCatalogReloaded;
   final Future<String?> Function(LiteratureItem item)? onDemandFetchItem;
   final Future<bool> Function(String path, String title) revealFile;
@@ -213,6 +220,7 @@ class LibraryViewModel extends ChangeNotifier {
       if (_activeSmartFilter == null) _scope = LibraryScope.all;
     }
     _allItems = await _repo.queryItems(const FilterQuery());
+    _graphLinks = null;
     _byId = {for (final item in _allItems) item.id: item};
     // Use the whole live library, independent of search and folder filters.
     // A remote deletion must also release a now invisible selection.
@@ -814,12 +822,14 @@ class LibraryViewModel extends ChangeNotifier {
         label: label,
       ),
     );
+    _graphLinks = null;
     await _refreshSelectedItemLinks();
     _flash('已建立跨文献关联');
   }
 
   Future<void> deleteLink(String linkId) async {
     await _repo.deleteDocLink(linkId);
+    _graphLinks = null;
     await _refreshSelectedItemLinks();
     notifyListeners();
   }

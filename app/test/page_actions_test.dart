@@ -147,7 +147,7 @@ void main() {
       }
 
       // Leave and reenter the same render window while earlier requests are
-      // still running. The first page should stay evicted after settling.
+      // still running. Keep the previous page warm without moving the camera.
       for (var i = 0; i < 6; i++) {
         scrollTo(first.y);
         scrollTo(last.maxY - 240);
@@ -166,10 +166,16 @@ void main() {
       vm.viewportRepaint.removeListener(recordWidth);
       expect(widths, hasLength(2));
       expect(widths.last, greaterThan(widths.first));
-      expect(vm.pdfImageForPage(0), isNull);
+      for (var i = 0; i < 200 && vm.pdfImageForPage(0) == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final previous = vm.pdfImageForPage(0);
+      expect(previous, isNotNull);
       expect(vm.pdfImageForPage(1)!.width, widths.last);
       expect(vm.currentVisiblePage(size), 1);
       expect(vm.pan, finalPan);
+      scrollTo(first.y);
+      expect(vm.pdfImageForPage(0), same(previous));
     },
   );
 

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -11,6 +12,7 @@ class PdfLinkPreview extends StatelessWidget {
     required this.bounds,
     required this.viewport,
     required this.text,
+    this.image,
     required this.external,
     required this.onTap,
     required this.onEnter,
@@ -20,6 +22,7 @@ class PdfLinkPreview extends StatelessWidget {
   final Rect bounds;
   final Size viewport;
   final String text;
+  final ui.Image? image;
   final bool external;
   final VoidCallback onTap;
   final VoidCallback onEnter;
@@ -39,7 +42,9 @@ class PdfLinkPreview extends StatelessWidget {
       textScaler: MediaQuery.textScalerOf(context),
     )..layout();
     final width = math.min(
-      math.min(measure.width.ceilToDouble() + 36, 490.0),
+      image == null
+          ? math.min(measure.width.ceilToDouble() + 36, 490.0)
+          : (image!.width * .65 + 26).clamp(250.0, 540.0),
       viewport.width - 20,
     );
     measure.dispose();
@@ -89,12 +94,43 @@ class PdfLinkPreview extends StatelessWidget {
                     BoxShadow(color: Color(0x30000000), blurRadius: 2),
                   ],
                 ),
-                child: Text(
-                  text,
-                  maxLines: 8,
-                  overflow: TextOverflow.ellipsis,
-                  style: style,
-                ),
+                child: image != null && room > 110
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: style.copyWith(
+                              fontSize: 12,
+                              color: PasteColors.inkMuted,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Flexible(
+                            child: Center(
+                              heightFactor: 1,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxHeight: 340,
+                                ),
+                                child: RawImage(
+                                  image: image,
+                                  fit: BoxFit.contain,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        text,
+                        maxLines: 8,
+                        overflow: TextOverflow.ellipsis,
+                        style: style,
+                      ),
               ),
               if (!external)
                 Positioned(

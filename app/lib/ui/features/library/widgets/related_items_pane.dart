@@ -57,6 +57,15 @@ class _RelatedItemsPaneState extends State<RelatedItemsPane> {
     );
   }
 
+  void _select(LiteratureItem target) {
+    // Opening an out-of-scope target must not discard the user's search.
+    if (vm.items.any((i) => i.id == target.id)) {
+      vm.selectItem(target.id);
+    } else {
+      widget.onOpen(target);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final index = vm.citations;
@@ -64,17 +73,22 @@ class _RelatedItemsPaneState extends State<RelatedItemsPane> {
     final links = vm.selectedItemLinks;
     final manual = [
       for (final link in [...links.outgoing, ...links.backlinks])
-        if (vm.findItemById(
-              link.srcItemId == item.id ? link.dstItemId : link.srcItemId,
-            )
-            case final target?)
-          (target: target, link: link),
+        if (link.srcItemId == item.id || link.dstItemId == item.id)
+          if (vm.findItemById(
+                link.srcItemId == item.id ? link.dstItemId : link.srcItemId,
+              )
+              case final target?)
+            (target: target, link: link),
     ];
     return ListenableBuilder(
       listenable: index,
       builder: (context, _) {
-        final outgoing = index.references(item.id);
-        final incoming = index.citedBy(item.id);
+        final outgoing = item.isStandaloneNote
+            ? const <String, String>{}
+            : index.references(item.id);
+        final incoming = item.isStandaloneNote
+            ? const <String, String>{}
+            : index.citedBy(item.id);
         final subtitle = switch (item.pdfSha256) {
           _ when index.unreadable(item.pdfSha256) => '无法读取此 PDF',
           null => '未关联 PDF，仍可查找库内被引',
@@ -214,14 +228,7 @@ class _RelatedItemsPaneState extends State<RelatedItemsPane> {
           Expanded(
             child: InkWell(
               borderRadius: BorderRadius.circular(6),
-              onTap: () {
-                // Opening an out-of-scope target must not discard the user's search.
-                if (vm.items.any((i) => i.id == target.id)) {
-                  vm.selectItem(target.id);
-                } else {
-                  widget.onOpen(target);
-                }
-              },
+              onTap: () => _select(target),
               onDoubleTap: () => widget.onOpen(target),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(9, 7, 5, 7),

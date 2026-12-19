@@ -275,6 +275,8 @@ class CanvasViewModel extends ChangeNotifier {
     outlineHasText = false;
     _pdfPageTexts.clear();
     _pdfTextsInFlight.clear();
+    _previousViewTop = null;
+    _scrollStep = 1;
     _pdfPages.clear();
     _tileRequest?.cancel();
     _clearHighResTile();
@@ -497,7 +499,29 @@ class CanvasViewModel extends ChangeNotifier {
   // without rebuilding the tool panels and page controls.
   final _viewportRepaint = ValueNotifier<int>(0);
   Listenable get viewportRepaint => _viewportRepaint;
-  late final _pdfPages = PdfPageCache(() => _viewportRepaint.value++);
+  late final _pdfPages = PdfPageCache(
+    () => _viewportRepaint.value++,
+    maxBytes: (_isDesktop ? 96 : 48) << 20,
+    maxPages: _isDesktop ? 12 : 7,
+  );
+  bool _readerActive = true;
+  double? _previousViewTop;
+  int _scrollStep = 1;
+
+  void setReaderActive(bool active) {
+    if (_disposed || active == _readerActive) return;
+    _readerActive = active;
+    if (active) {
+      ensureVisiblePagesRendered(_lastViewportSize);
+      _scheduleHighResLod(_lastViewportSize);
+    } else {
+      _tileRequest?.cancel();
+      _clearHighResTile();
+      _pdfPages.clear();
+    }
+  }
+
+  void releaseOffscreenPages() => _pdfPages.releaseOffscreen();
   ui.Image? pdfImageForPage(int pageIndex) => _pdfPages[pageIndex];
 
   // Crisp viewport-clipped sub-region PDF tile when zoom exceeds base page DPI
@@ -1320,7 +1344,11 @@ class CanvasViewModel extends ChangeNotifier {
 
   void ensureVisiblePagesRendered(Size viewportSize, {bool moving = false}) {
     _lastViewportSize = viewportSize;
-    if (_sources.isEmpty || _layout.pages.isEmpty || viewportSize.isEmpty) {
+    if (!_readerActive ||
+        _disposed ||
+        _sources.isEmpty ||
+        _layout.pages.isEmpty ||
+        viewportSize.isEmpty) {
       return;
     }
     final view = ui.Rect.fromPoints(
@@ -1334,16 +1362,41 @@ class CanvasViewModel extends ChangeNotifier {
     final reading = (_zoom * _effectiveDpr * 2.6).clamp(.8, 4.0);
     final visible = <int, double>{};
     final nearby = <int, double>{};
-    for (final p in _layout.pagesBetween(view.top - 400, view.bottom + 400)) {
+    final previous = _previousViewTop;
+    if (previous != null && (view.top - previous).abs() > .1) {
+      _scrollStep = view.top > previous ? 1 : -1;
+    }
+    _previousViewTop = view.top;
+    int? first, last;
+    for (final p in _layout.pagesBetween(view.top, view.bottom)) {
+      first ??= p.pageIndex;
+      last = p.pageIndex;
       final source = p.pdfIndex;
       if (source == null) continue;
       if (p.pdfWorldRect.toUiRect().overlaps(view)) {
         visible[source] = moving ? preview : reading;
-      } else {
+      }
+    }
+    // Follow the visible sheet order, not PDF page numbers: pages can be
+    // reordered, blank, or sourced from a different document.
+    final start = first ?? currentVisiblePage(viewportSize);
+    final end = last ?? start;
+    void neighbor(int index) {
+      if (index < 0 || index >= _layout.pages.length) return;
+      final source = _layout.pages[index].pdfIndex;
+      if (source != null && !visible.containsKey(source)) {
         nearby[source] = preview;
       }
     }
-    _pdfPages.update(_sources, {...visible, ...nearby});
+
+    if (visible.isEmpty) neighbor(start);
+    final ahead = _scrollStep > 0 ? end : start;
+    neighbor(ahead + _scrollStep);
+    if (!moving) {
+      neighbor((_scrollStep > 0 ? start : end) - _scrollStep);
+      neighbor(ahead + 2 * _scrollStep);
+    }
+    _pdfPages.update(_sources, visible, prefetch: nearby);
     if (_highResTile != null && !visible.containsKey(_highResTile!.pageIndex)) {
       _clearHighResTile();
     }
@@ -1364,7 +1417,12 @@ class CanvasViewModel extends ChangeNotifier {
   /// of the focused PDF page whenever needed screen DPI exceeds the base texture
   /// (capped safely at 3200x2400px).
   Future<void> _renderHighResViewportTile(Size viewportSize) async {
-    if (_sources.isEmpty || _layout.pages.isEmpty || _zoom <= 1.15) return;
+    if (!_readerActive ||
+        _sources.isEmpty ||
+        _layout.pages.isEmpty ||
+        _zoom <= 1.15) {
+      return;
+    }
 
     final topLeft = screenToWorld(ui.Offset.zero);
     final botRight = screenToWorld(
@@ -1579,6 +1637,9 @@ class CanvasViewModel extends ChangeNotifier {
   String linkLabel(PdfLinkHit hit, PdfLinkTarget entry) {
     if (entry.text.isNotEmpty) return entry.text;
     final page = _linkPage(hit, entry);
+    if (entry.visual case final visual? when page != null) {
+      return '${visual.title}   ·   第 ${page.pageIndex + 1} 页';
+    }
     return page == null ? '' : '跳转到第 ${page.pageIndex + 1} 页';
   }
 
@@ -1596,6 +1657,10 @@ class CanvasViewModel extends ChangeNotifier {
     );
     _switchSheet(page.pageIndex);
     final pdf = page.pdfWorldRect;
+    if (entry.visual?.content case final bounds?) {
+      _revealRect(bounds.shift(ui.Offset(pdf.x, pdf.y)), size);
+      return;
+    }
     if (entry.point case final point?) {
       _revealRect(
         ui.Rect.fromLTWH(pdf.x + point.dx, pdf.y + point.dy, 1, 1),
