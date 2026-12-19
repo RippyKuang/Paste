@@ -17,6 +17,7 @@ import 'package:paste_app/ui/features/canvas/widgets/reader_sidebar.dart';
 import 'package:paste_app/ui/features/canvas/widgets/reader_thumbnails.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import 'pdf_fixture.dart';
 import 'text_pdf.dart';
 
 void main() {
@@ -35,7 +36,7 @@ void main() {
   });
   tearDown(() {
     ffi.dispose();
-    dir.deleteSync(recursive: true);
+    return deletePdfFixture(dir);
   });
 
   test(

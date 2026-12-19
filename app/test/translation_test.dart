@@ -22,6 +22,8 @@ import 'package:paste_app/ui/features/canvas/widgets/canvas_painters.dart';
 import 'package:paste_app/ui/features/canvas/widgets/translation_card.dart';
 import 'package:pdfrx/pdfrx.dart' show Pdfrx, pdfrxFlutterInitialize;
 
+import 'pdf_fixture.dart';
+
 // Preload the actual PDF with runAsync before pumping the widget tree.
 // The viewport will otherwise try to reopen it under the test clock.
 class _LoadedCanvas extends CanvasViewModel {
@@ -191,7 +193,7 @@ void main() {
         vm.dispose();
         translator.dispose();
         ffi.dispose();
-        dir.deleteSync(recursive: true);
+        return deletePdfFixture(dir);
       });
       await tester.pumpWidget(
         MaterialApp(

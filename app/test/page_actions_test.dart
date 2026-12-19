@@ -12,6 +12,8 @@ import 'package:paste_app/ui/features/canvas/view_models/canvas_view_model.dart'
 import 'package:paste_app/ui/features/canvas/widgets/canvas_painters.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import 'pdf_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
@@ -49,7 +51,7 @@ void main() {
     addTearDown(() {
       vm.dispose();
       ffi.dispose();
-      dir.deleteSync(recursive: true);
+      return deletePdfFixture(dir);
     });
     const size = ui.Size(420, 580);
     await vm.initialize(size, 1);
@@ -134,7 +136,7 @@ void main() {
       addTearDown(() {
         vm.dispose();
         ffi.dispose();
-        dir.deleteSync(recursive: true);
+        return deletePdfFixture(dir);
       });
 
       await vm.initialize(size, 1);
@@ -186,7 +188,7 @@ void main() {
       final ffi = PasteFfiService.open(dir.path);
       addTearDown(() {
         ffi.dispose();
-        dir.deleteSync(recursive: true);
+        return deletePdfFixture(dir);
       });
       final library = LibraryRepository(ffi: ffi);
       final repo = CanvasRepository(ffi: ffi);
@@ -229,7 +231,7 @@ void main() {
       var ffi = PasteFfiService.open(dir.path);
       addTearDown(() {
         ffi.dispose();
-        dir.deleteSync(recursive: true);
+        return deletePdfFixture(dir);
       });
       final library = LibraryRepository(ffi: ffi);
       final repo = CanvasRepository(ffi: ffi);

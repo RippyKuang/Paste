@@ -10,6 +10,7 @@ import 'package:paste_app/domain/models/canvas_models.dart';
 import 'package:paste_app/ui/features/canvas/view_models/canvas_view_model.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import 'pdf_fixture.dart';
 import 'text_pdf.dart';
 
 void main() {
@@ -109,8 +110,7 @@ void main() {
     } finally {
       vm.dispose();
       ffi.dispose();
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      root.deleteSync(recursive: true);
+      await deletePdfFixture(root);
     }
   });
 }
