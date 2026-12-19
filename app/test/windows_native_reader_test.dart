@@ -75,6 +75,37 @@ void main() {
         (await vm.sourcePages[page]!.loadText())?.fullText,
         contains('page 101'),
       );
+
+      // Switch tabs during a pinch followed by a pan. The hidden reader
+      // should release its pages and defer typesetting until reactivated.
+      await vm.renderAllNotes();
+      final beforePinch = vm.displayImageForNote(note.id);
+      expect(beforePinch, isNotNull);
+      vm.zoomAndPanAt(
+        const Offset(600, 245),
+        2.5 / vm.zoom,
+        const Offset(0, -4),
+        size,
+      );
+      vm.panBy(const Offset(0, -3), size);
+      vm.setReaderActive(false);
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(vm.pdfImageForPage(page), isNull);
+      expect(vm.highResTile, isNull);
+      expect(vm.displayImageForNote(note.id), same(beforePinch));
+
+      vm.setReaderActive(true);
+      for (var i = 0; i < 150; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        if ((vm.pdfImageForPage(page)?.width ?? 0) >= 1600 &&
+            vm.displayImageForNote(note.id) != beforePinch) {
+          break;
+        }
+      }
+      expect(vm.currentVisiblePage(size), page);
+      expect(vm.pdfImageForPage(page)?.width, greaterThanOrEqualTo(1600));
+      expect(vm.displayImageForNote(note.id), isNotNull);
+      expect(vm.displayImageForNote(note.id), isNot(same(beforePinch)));
     } finally {
       vm.dispose();
       ffi.dispose();

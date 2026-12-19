@@ -515,6 +515,8 @@ class CanvasViewModel extends ChangeNotifier {
       ensureVisiblePagesRendered(_lastViewportSize);
       _scheduleHighResLod(_lastViewportSize);
     } else {
+      // Resume any pending zoom-dependent note refresh on activation.
+      _lodDebounce?.cancel();
       _tileRequest?.cancel();
       _clearHighResTile();
       _pdfPages.clear();
@@ -1072,6 +1074,7 @@ class CanvasViewModel extends ChangeNotifier {
     _lodDebounce?.cancel();
     // A pan in the same gesture must not discard a pending note refresh.
     _pendingNoteRefresh |= rerenderNotes;
+    if (!_readerActive) return;
     _lodDebounce = Timer(const Duration(milliseconds: 130), () {
       if (_disposed) return;
       if (afterPan) ensureVisiblePagesRendered(_lastViewportSize);
