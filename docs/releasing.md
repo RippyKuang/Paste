@@ -1,10 +1,16 @@
 # 发布 Paste
 
-[Release 工作流](../.github/workflows/release.yml) 为 Linux x64、Android ARM64、Chrome 和 Firefox 构建发行包。普通分支推送不会发布。版本号以 [app/pubspec.yaml](../app/pubspec.yaml) 为准，例如 `1.0.0+1` 对应 `v1.0.0`，加号后的数字是 Android 构建号。
+[Release 工作流](../.github/workflows/release.yml) 为 Windows x64、Linux x64、Android ARM64、Chrome 和 Firefox 构建发行包。普通分支推送不会发布。版本号以 [app/pubspec.yaml](../app/pubspec.yaml) 为准，例如 `1.1.0+3` 对应 `v1.1.0`，加号后的数字是 Android 构建号。
 
 ## 先试跑构建
 
 在 [Actions → Release](https://github.com/RippyKuang/Paste/actions/workflows/release.yml) 选择 **Run workflow** 和待验证分支。手动运行会执行测试，生成可下载的工作流产物。Android 使用测试签名，流程会跳过正式签名和创建 Release。开发机上的验证命令见 [开发与测试](../README.md#开发与测试)。
+
+## 验证 Windows x64
+
+Windows 任务在 `windows-2025` 上编译 MSVC 版 Rust 库和 Flutter 应用，使用程序目录中的 `paste_ffi.dll` 运行测试，再由 [package_windows.ps1](../scripts/package_windows.ps1) 生成 `Paste-windows-x64.zip`。脚本会拒绝缺失或空的必需文件，以及与 Rust 构建结果不同的 DLL。Windows 包目前未做代码签名。
+
+手动试跑时下载 `windows` 产物，解开外层工作流归档后，再解压内部的 `Paste-windows-x64.zip`。检查 `Paste\paste_app.exe` 能否启动、导入并重新打开中文文件名的 PDF、显示关系图谱，以及在切换阅读标签后恢复页面清晰度。正式发布页直接提供内层 ZIP。
 
 ## 配置 Android 签名
 
@@ -34,7 +40,7 @@ git tag -a "$tag" -m "Paste $tag"
 git push origin "refs/tags/$tag"
 ```
 
-4. 在 [Actions](https://github.com/RippyKuang/Paste/actions) 检查标签版本校验、插件测试、Rust 测试、Flutter 分析和测试、两端打包结果。全部通过后，发布任务用工作流自带的 `GITHUB_TOKEN` 和 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 Release。只有该任务取得 `contents: write` 权限。
-5. 打开 [Releases](https://github.com/RippyKuang/Paste/releases)，下载四个发行包和 `SHA256SUMS`，在同一目录中运行 `sha256sum --check SHA256SUMS`。Firefox 包供临时安装，发布到浏览器商店需另行提交审核。
+4. 在 [Actions](https://github.com/RippyKuang/Paste/actions) 检查标签版本校验、插件测试、Rust 测试、Flutter 分析和测试、三端打包结果。全部通过后，发布任务用工作流自带的 `GITHUB_TOKEN` 和 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 Release。只有该任务取得 `contents: write` 权限。
+5. 打开 [Releases](https://github.com/RippyKuang/Paste/releases)，下载五个发行包和 `SHA256SUMS`，在同一目录中运行 `sha256sum --check SHA256SUMS`。Firefox 包供临时安装，发布到浏览器商店需另行提交审核。
 
 网络等临时问题可以在 Actions 中重跑失败任务。需要改动源码时应使用新版本和新标签，保留已发布标签的指向。
