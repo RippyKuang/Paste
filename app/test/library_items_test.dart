@@ -112,6 +112,18 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final (width, tooltip) in [(1280.0, '新建 / 导入条目'), (390.0, '添加或导入文献')]) {
+    testWidgets('Library shows the project license at width $width', (
+      tester,
+    ) async {
+      await showLibrary(tester, Size(width, 800));
+      await tap(tester, find.byTooltip(tooltip));
+      await tap(tester, find.text('开源许可…'));
+      expect(find.byType(LicensePage), findsOneWidget);
+      expect(find.textContaining('GPL-3.0-only'), findsOneWidget);
+    });
+  }
+
   testWidgets('Unused tags can be managed without filtering out the library', (
     tester,
   ) async {

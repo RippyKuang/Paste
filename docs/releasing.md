@@ -41,6 +41,12 @@ git push origin "refs/tags/$tag"
 ```
 
 4. 在 [Actions](https://github.com/RippyKuang/Paste/actions) 检查标签版本校验、插件测试、Rust 测试、Flutter 分析和测试、三端打包结果。全部通过后，发布任务用工作流自带的 `GITHUB_TOKEN` 和 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 Release。只有该任务取得 `contents: write` 权限。
-5. 打开 [Releases](https://github.com/RippyKuang/Paste/releases)，下载五个发行包和 `SHA256SUMS`，在同一目录中运行 `sha256sum --check SHA256SUMS`。Firefox 包供临时安装，发布到浏览器商店需另行提交审核。
+5. 打开 [Releases](https://github.com/RippyKuang/Paste/releases)，下载五个发行包、`Paste-source.tar.gz` 和 `SHA256SUMS`，在同一目录中运行 `sha256sum --check SHA256SUMS`。确认发布说明中的许可证和源码链接可用。Firefox 包供临时安装，发布到浏览器商店需另行提交审核。
 
 网络等临时问题可以在 Actions 中重跑失败任务。需要改动源码时应使用新版本和新标签，保留已发布标签的指向。
+
+## 许可证与源码
+
+工作流用 `git archive` 从构建所用的提交生成 `Paste-source.tar.gz`，其中包含项目源码、依赖锁文件和构建脚本。Windows、Linux 和浏览器插件包在根目录附带 [LICENSE](../LICENSE)。Flutter 从 [app/LICENSE](../app/LICENSE) 收集应用许可证，构建前会校验两份文件完全一致。Android、Windows 和 Linux 用户可以从文库菜单打开「开源许可」。
+
+更新 `typst-assets` 时，请对照 `rust/Cargo.lock` 中的版本，同步该 crate 的 `LICENSE` 和 `NOTICE` 到 [app/assets/licenses/typst-assets](../app/assets/licenses/typst-assets/)。

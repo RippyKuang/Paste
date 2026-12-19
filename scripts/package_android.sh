@@ -27,3 +27,14 @@ else
 fi
 "$signer" verify --verbose "$target"
 unzip -tq "$target" lib/arm64-v8a/libpaste_ffi.so
+python3 - "$target" "$root/LICENSE" <<'PY'
+import gzip
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as apk:
+    notices = gzip.decompress(apk.read("assets/flutter_assets/NOTICES.Z"))
+    if b"paste_app\n\n" + Path(sys.argv[2]).read_bytes() not in notices:
+        sys.exit("APK does not contain the project license under paste_app")
+PY

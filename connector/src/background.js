@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Paste contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
 import {capture, readPage, webUrl} from './capture.js';
 
 const api = globalThis.browser ?? chrome;

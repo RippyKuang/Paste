@@ -1,6 +1,7 @@
 {
   "name": "paste-connector",
   "private": true,
+  "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {"test":"node --test test/*.test.js","build":"node build.js"}
 }

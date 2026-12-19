@@ -31,6 +31,17 @@ jobs:
             echo "::error::Expected tag v${version%+*} from app/pubspec.yaml"
             exit 1
           fi
+      - name: Verify Flutter license and archive the checked-out source
+        run: |
+          cmp LICENSE app/LICENSE
+          git archive --format=tar.gz --prefix=Paste-source/ -o Paste-source.tar.gz HEAD
+          tar -xOzf Paste-source.tar.gz Paste-source/LICENSE | cmp LICENSE -
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: Paste-source.tar.gz
+          if-no-files-found: error
+          compression-level: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
@@ -43,6 +54,7 @@ jobs:
           for browser in chrome firefox; do
             archive="app/build/connector/paste-connector-$browser.zip"
             unzip -tq "$archive"
+            unzip -p "$archive" LICENSE | cmp LICENSE -
             unzip -p "$archive" manifest.json | jq -e '.manifest_version == 3'
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,6 +134,7 @@ jobs:
           test -x "$release/bundle/paste_app"
           test -s "$release/bundle/lib/libpaste_ffi.so"
           test -s "$release/bundle/lib/libpdfium.so"
+          cmp LICENSE "$release/bundle/LICENSE"
           mkdir -p dist
           tar -czf dist/Paste-linux-x64.tar.gz --transform='s,^bundle,Paste,' -C "$release" bundle
       - name: Build Android ARM64
@@ -211,6 +224,8 @@ jobs:
           fi
           echo >> "$notes"
           echo "[下载安装与插件配对]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#下载安装)" >> "$notes"
+          echo >> "$notes"
+          echo "Paste 采用 [GPL-3.0-only]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/LICENSE)。[下载本版本的项目源码和构建脚本]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/Paste-source.tar.gz)" >> "$notes"
           cd dist
           apk=Paste-android-arm64.apk
           if [[ -s Paste-android-arm64-test.apk ]]; then
@@ -218,7 +233,7 @@ jobs:
             echo >> "$notes"
             echo '本次 Android APK 采用临时测试签名，可能无法覆盖安装。请在切换签名前备份文库。' >> "$notes"
           fi
-          files=(Paste-windows-x64.zip Paste-linux-x64.tar.gz "$apk" paste-connector-chrome.zip paste-connector-firefox.zip)
+          files=(Paste-windows-x64.zip Paste-linux-x64.tar.gz "$apk" paste-connector-chrome.zip paste-connector-firefox.zip Paste-source.tar.gz)
           for file in "${files[@]}"; do test -s "$file"; done
           unzip -tq Paste-windows-x64.zip
           sha256sum "${files[@]}" > SHA256SUMS

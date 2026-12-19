@@ -93,7 +93,7 @@ BEGIN
             VALUE "FileDescription", "Paste" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "paste_app" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 dev.paste. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 dev.paste and Paste contributors. GPL-3.0-only" "\0"
             VALUE "OriginalFilename", "paste_app.exe" "\0"
             VALUE "ProductName", "paste_app" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"

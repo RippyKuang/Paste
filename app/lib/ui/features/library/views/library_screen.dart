@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../../data/services/android_platform_service.dart';
 import '../../../../domain/models/library_models.dart';
+import '../../../core/licenses.dart';
 import '../../../core/responsive.dart';
 import '../../../core/theme.dart';
 import '../view_models/library_view_model.dart';
@@ -668,6 +669,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   if (v == 'bib_out') _showExportBibtexDialog();
                   if (v == 'cloud_sync') widget.onOpenSyncSettings?.call();
                   if (v == 'connector') widget.onOpenConnector?.call();
+                  if (v == 'licenses') showPasteLicenses(context);
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(
@@ -748,6 +750,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ),
                   ],
+                  const PopupMenuItem(
+                    value: 'licenses',
+                    height: 36,
+                    child: _MenuRow(
+                      icon: Icons.info_outline_rounded,
+                      label: '开源许可…',
+                    ),
+                  ),
                 ],
                 child: const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 6, vertical: 5),

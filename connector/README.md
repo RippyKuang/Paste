@@ -42,3 +42,7 @@ node connector/build.js
 ```
 
 修改桌面接收端后需重新构建 Rust 核心和 Flutter 应用。Linux 可运行 `./scripts/run_linux.sh`。
+
+## 许可证
+
+Paste Connector 采用 [GPL-3.0-only](../LICENSE)。Chrome 和 Firefox 扩展包的根目录均附有 `LICENSE`。

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 import 'dart:async';
 import 'dart:io';
 
@@ -44,6 +46,11 @@ Future<void> main() async {
     yield LicenseEntryWithLineBreaks([
       'ECDICT',
     ], await rootBundle.loadString('assets/dictionary/LICENSE'));
+    for (final file in ['LICENSE', 'NOTICE']) {
+      yield LicenseEntryWithLineBreaks([
+        'typst-assets',
+      ], await rootBundle.loadString('assets/licenses/typst-assets/$file'));
+    }
   });
   final translator = TranslationService.open(
     File(p.join(supportDir.path, 'translation_mode')),

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../domain/models/library_models.dart';
+import '../../../core/licenses.dart';
 import '../../../core/theme.dart';
 import '../view_models/library_view_model.dart';
 import 'library_selection.dart';
@@ -588,6 +589,14 @@ class MobileLibraryView extends StatelessWidget {
                     onOpenConnector!();
                   },
                 ),
+              ListTile(
+                leading: const Icon(Icons.info_outline_rounded),
+                title: const Text('开源许可…'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  showPasteLicenses(context);
+                },
+              ),
             ],
           ),
         ),

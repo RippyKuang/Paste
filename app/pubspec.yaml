@@ -69,6 +69,8 @@ flutter:
   assets:
     - assets/dictionary/en-zh.bin
     - assets/dictionary/LICENSE
+    - assets/licenses/typst-assets/LICENSE
+    - assets/licenses/typst-assets/NOTICE
 
   # To add assets to your application, add an assets section, like this:
   # assets:

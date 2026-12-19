@@ -11,4 +11,4 @@ PRODUCT_NAME = paste_app
 PRODUCT_BUNDLE_IDENTIFIER = dev.paste.pasteApp
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 dev.paste. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 dev.paste and Paste contributors. GPL-3.0-only

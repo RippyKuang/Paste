@@ -24,6 +24,7 @@ for (const browser of ['chrome', 'firefox']) {
     };
   }
   writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
   const files = ['background.js', 'capture.js', 'popup.html', 'popup.css', 'popup.js'];
   for (const file of files) copyFileSync(join(src, file), join(dir, file));
   for (const [size, name] of Object.entries(manifest.icons)) {
@@ -31,6 +32,6 @@ for (const browser of ['chrome', 'firefox']) {
   }
   const zip = join(output, 'paste-connector-' + browser + '.zip');
   rmSync(zip, {force:true});
-  execFileSync('zip', ['-q', '-X', zip, 'manifest.json', ...files, ...Object.values(manifest.icons)], {cwd:dir});
+  execFileSync('zip', ['-q', '-X', zip, 'manifest.json', 'LICENSE', ...files, ...Object.values(manifest.icons)], {cwd:dir});
   console.log(zip);
 }
