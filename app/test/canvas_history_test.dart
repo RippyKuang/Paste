@@ -319,6 +319,88 @@ void main() {
   Finder getOutline() => find.byKey(const ValueKey('note-outline'));
 
   testWidgets(
+    'Tab indents the focused note, keeping undo and the original selection',
+    (tester) async {
+      await openScreen(tester);
+      await tester.runAsync(
+        () => vm.createNoteAtScreen(const Offset(190, 210)),
+      );
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField);
+      final input = tester.widget<TextField>(field);
+      final controller = input.controller!;
+
+      Future<void> tab({bool shift = false}) async {
+        if (shift) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        if (shift) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+        expect(input.focusNode!.hasPrimaryFocus, isTrue);
+        expect(vm.editingNote!.content, controller.text);
+      }
+
+      await tester.pump(const Duration(milliseconds: 650));
+      await tab();
+      expect(controller.text, '    ');
+      expect(controller.selection.extentOffset, 4);
+      await tester.pump(const Duration(milliseconds: 650));
+      await ctrl(tester, LogicalKeyboardKey.keyZ);
+      expect(vm.editingNote!.content, isEmpty);
+      await tab(shift: true);
+      expect(controller.text, isEmpty);
+      await ctrl(tester, LogicalKeyboardKey.keyZ, shift: true);
+      expect(vm.editingNote!.content, '    ');
+
+      const source = '- 父项\n- 子项🐈\n- 子项二\n- 末项';
+      await tester.enterText(field, source);
+      final first = source.indexOf('- 子项');
+      final last = source.indexOf('- 末项');
+      final original = TextSelection(baseOffset: last, extentOffset: first);
+      controller.selection = original;
+      await tab();
+      expect(controller.text, '- 父项\n    - 子项🐈\n    - 子项二\n- 末项');
+      expect(controller.selection.baseOffset, last + 8);
+      expect(controller.selection.extentOffset, first + 4);
+      final indented = controller.selection;
+      controller.selection = const TextSelection.collapsed(offset: 0);
+      final preview = controller.buildTextSpan(
+        context: tester.element(field),
+        withComposing: true,
+      );
+      expect(preview.toPlainText(), '- 父项\n    • 子项🐈\n    • 子项二\n• 末项');
+      controller.selection = indented;
+      await tab(shift: true);
+      expect(controller.text, source);
+      expect(controller.selection, original);
+
+      await tester.enterText(field, '\t一\n  二');
+      await tab(shift: true);
+      expect(controller.text, '\t一\n二');
+      controller.selection = const TextSelection.collapsed(offset: 1);
+      await tab(shift: true);
+      expect(controller.text, '一\n二');
+      expect(controller.selection.extentOffset, 0);
+
+      await tester.tap(find.text('Typst'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, '甲🐈乙');
+      controller.selection = const TextSelection.collapsed(offset: 3);
+      await tab();
+      expect(controller.text, '甲🐈    乙');
+      expect(controller.selection.extentOffset, 7);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(vm.editingNote, isNull);
+      expect((await saved()).notes.single.content, '甲🐈    乙');
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.android,
+    }),
+  );
+
+  testWidgets(
     'An inline note keeps the canvas width, supports dragging, and saves both dimensions',
     (tester) async {
       await openScreen(tester);
@@ -475,6 +557,12 @@ void main() {
       );
       tester.testTextInput.updateEditingValue(composing);
       await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(
+        tester.widget<TextField>(field).focusNode!.hasPrimaryFocus,
+        isTrue,
+      );
       expect(controller.value, composing);
       expect(
         spans().children!.whereType<TextSpan>().any(

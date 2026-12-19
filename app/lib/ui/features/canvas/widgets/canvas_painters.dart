@@ -213,6 +213,18 @@ class SpatialPaperAndInkPainter extends CustomPainter {
       );
     }
 
+    if (vm.referencePage case final index?) {
+      if (vm.layout.displays(index)) {
+        clipToPage(index);
+        canvas.drawPath(
+          textPath(index, vm.reference!.blocks, padding: .65 * invZoom),
+          Paint()
+            ..color = const Color(0x5A609FFF)
+            ..blendMode = BlendMode.multiply,
+        );
+      }
+    }
+
     final search = vm.search;
     if (search != null) {
       final tint = Paint()..blendMode = BlendMode.multiply;

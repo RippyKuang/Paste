@@ -1,7 +1,12 @@
 import 'dart:io';
 
 // A searchable PDF without a bookmark tree, with one content stream per page.
-File textPdf(Directory dir, String name, List<List<String>> pages) {
+File textPdf(
+  Directory dir,
+  String name,
+  List<List<String>> pages, {
+  Map<int, String> annotations = const {},
+}) {
   final kids = [for (var i = 0; i < pages.length; i++) '${4 + i} 0 R']
       .join(' ');
   final objects = [
@@ -10,6 +15,7 @@ File textPdf(Directory dir, String name, List<List<String>> pages) {
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     for (var i = 0; i < pages.length; i++)
       '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
+          '${annotations.containsKey(i) ? "/Annots [${annotations[i]}] " : ""}'
           '/Resources << /Font << /F1 3 0 R >> >> /Contents ${4 + pages.length + i} 0 R >>',
   ];
   for (final lines in pages) {

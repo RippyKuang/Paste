@@ -7,6 +7,7 @@ pub fn markdown_to_typst(md: &str) -> String {
     let mut in_code_fence = false;
     let mut in_display_math = false;
     let mut math_buf = String::new();
+    let mut last_prose_line = None;
 
     while i < lines.len() {
         let line = lines[i];
@@ -64,6 +65,9 @@ pub fn markdown_to_typst(md: &str) -> String {
             continue;
         }
 
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = &line[..line.len() - body.len()];
+
         // Headings (#, ##, ###)
         if let Some(rest) = trimmed.strip_prefix("#### ") {
             out.push_str("==== ");
@@ -86,14 +90,17 @@ pub fn markdown_to_typst(md: &str) -> String {
             out.push_str(&convert_inline_markdown(rest));
             out.push_str("]\n");
         } else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) {
+            out.push_str(indent);
             out.push_str("- [✓] ");
             out.push_str(&convert_inline_markdown(rest));
             out.push('\n');
         } else if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            out.push_str(indent);
             out.push_str("- [☐] ");
             out.push_str(&convert_inline_markdown(rest));
             out.push('\n');
         } else if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            out.push_str(indent);
             out.push_str("- ");
             out.push_str(&convert_inline_markdown(rest));
             out.push('\n');
@@ -102,8 +109,21 @@ pub fn markdown_to_typst(md: &str) -> String {
         } else if trimmed.is_empty() {
             out.push('\n');
         } else {
-            out.push_str(&convert_inline_markdown(line));
+            // Typst collapses ordinary spaces in prose. Keep each full Tab
+            // visible and start indented lines below the preceding text.
+            let levels = indent.replace('\t', "    ").len() / 4;
+            if levels > 0 {
+                if i > 0 && last_prose_line == Some(i - 1) {
+                    out.push_str("\\\n");
+                }
+                out.push_str(indent);
+                out.push_str(&format!("#h({levels}em)"));
+                out.push_str(&convert_inline_markdown(body));
+            } else {
+                out.push_str(&convert_inline_markdown(line));
+            }
             out.push('\n');
+            last_prose_line = Some(i);
         }
 
         i += 1;
@@ -281,4 +301,25 @@ fn escape_typst_text(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown_to_typst;
+
+    #[test]
+    fn markdown_tabs_indent_prose_and_leave_fenced_code_intact() {
+        assert_eq!(
+            markdown_to_typst("    One\n        Two\n```\n    code\n```"),
+            "    #h(1em)One\n\\\n        #h(2em)Two\n```\n    code\n```\n"
+        );
+    }
+
+    #[test]
+    fn markdown_list_indentation_survives_conversion() {
+        assert_eq!(
+            markdown_to_typst("- Parent\n    * Nested\n    - [x] Done\n    - [ ] Later\n- Next"),
+            "- Parent\n    - Nested\n    - [✓] Done\n    - [☐] Later\n- Next\n"
+        );
+    }
 }

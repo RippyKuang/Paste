@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/library_models.dart';
@@ -30,6 +31,22 @@ class PasteColors {
 
 class PasteTheme {
   static ThemeData light() {
+    final windows = defaultTargetPlatform == TargetPlatform.windows;
+    final family = windows ? 'Segoe UI' : null;
+    final fallback = windows
+        ? const [
+            'Microsoft YaHei UI',
+            'Microsoft YaHei',
+            '微软雅黑',
+            'Noto Sans CJK SC',
+            'Source Han Sans SC',
+            'Segoe UI Emoji',
+          ]
+        : null;
+    final overlayText = TextStyle(
+      fontFamily: family,
+      fontFamilyFallback: fallback,
+    );
     final scheme = ColorScheme.fromSeed(
       seedColor: PasteColors.accent,
       brightness: Brightness.light,
@@ -37,13 +54,15 @@ class PasteTheme {
     );
     return ThemeData(
       useMaterial3: true,
+      fontFamily: family,
+      fontFamilyFallback: fallback,
       colorScheme: scheme,
       scaffoldBackgroundColor: PasteColors.surface,
       dividerColor: PasteColors.border,
       visualDensity: VisualDensity.compact,
       tooltipTheme: TooltipThemeData(
         waitDuration: const Duration(milliseconds: 450),
-        textStyle: const TextStyle(fontSize: 12.5, color: Colors.white),
+        textStyle: overlayText.copyWith(fontSize: 12.5, color: Colors.white),
         decoration: BoxDecoration(
           color: const Color(0xE618181B),
           borderRadius: BorderRadius.circular(5),
@@ -56,7 +75,7 @@ class PasteTheme {
           borderRadius: BorderRadius.circular(6),
           side: const BorderSide(color: PasteColors.border),
         ),
-        textStyle: const TextStyle(fontSize: 13.5, color: PasteColors.ink),
+        textStyle: overlayText.copyWith(fontSize: 13.5, color: PasteColors.ink),
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: Colors.white,

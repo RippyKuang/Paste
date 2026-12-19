@@ -36,12 +36,14 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   ffi: ^2.2.0
+  win32: ^6.4.0
   crypto: ^3.0.8
   pdfrx: ^3.7.0
   pdfium_dart: ^0.4.4
   path: ^1.9.1
   path_provider: ^2.1.6
   file_picker: ^13.6.3
+  url_launcher: ^6.3.3
 
 dev_dependencies:
   flutter_test:

@@ -14,7 +14,7 @@
 | --- | --- |
 | 收集论文 | 导入本地 PDF、BibTeX 和 Zotero 文库，通过 DOI 或 arXiv 编号补全题录，也可以从 Chrome 或 Firefox 一键保存网页和论文。 |
 | 整理文库 | 使用多级彩色文件夹、标签和阅读状态管理文献。支持批量操作、最近阅读、回收站、全文检索和整库 BibTeX 导出。 |
-| 追踪引用 | 在「相关」面板查看当前文库内识别到的引用和被引关系，搜索并手动关联文献。 |
+| 追踪引用 | 在正文中预览引用、跳转到文末条目，或打开网页链接。在「相关」面板查看文库内识别到的引用和被引关系，搜索并手动关联文献。 |
 | 阅读 PDF | 搜索正文、双击选词、高亮、添加批注和划词翻译。侧栏提供缩略图和可检索的文档目录，无书签时会尝试从文本和版式识别标题。 |
 | 写笔记 | 在 PDF 周围留出书写空间，或新建无 PDF 的独立笔记。支持压感手写、套索、图形、贴图，以及在文本框中直接编辑和预览 Markdown、Typst。 |
 | 编排与导出 | 插入空白页或外部 PDF，拖动排序，复制、剪切、删除、导出选中页。导出保留笔迹、高亮、图片和排版后的笔记，原始 PDF 保持不变。 |
@@ -25,6 +25,7 @@
 **第一次使用**　在文库打开「新建 / 导入条目」，选择「导入本地 PDF 文件…」或「新建独立笔记」。手机上用 `+` 打开菜单。在搜索栏输入 `未读/精读中 SLAM`，可以查找两种状态下匹配 SLAM 的条目。
 
 - 在电脑上用 `Ctrl` 加单击多选文献。阅读时按 `S` 选取正文，`P` 写字，`L` 套索，`E` 擦除，`T` 插入笔记，`V` 平移和选择。`Ctrl+F` 搜索正文，`Ctrl+Z` 撤销，`Ctrl+Shift+Z` 重做。
+- 在 `V` 或 `S` 模式下，鼠标悬停在引用或链接上查看预览，单击跳转。Android 上用手指长按预览、轻点跳转。文内跳转后可点左下角按钮或按 `Esc` 返回。没有内置链接的 PDF 会尝试根据正文编号或作者和年份匹配文末条目，依赖可提取的文字。
 - 左下角默认只显示在库文献和笔记用到的标签。点筛选框旁的眼睛图标可查看未使用的标签，在电脑上右键、Android 上长按即可删除。删除标签会保留文献和笔记。
 - 在 Android 上长按条目进入多选，长按文件夹打开操作菜单。手写笔和单指可以使用不同工具，在「更多操作 → 设置 → 单指功能」中切换，双指平移和缩放。
 - 点击阅读器左上角的侧栏按钮可切换「文档目录」和「页面」。「页面」右上角的 `+` 用于插入外部 PDF，末页的 `›＋` 新建空白页。通过「更多操作 → 导出 PDF」保存批注副本。
@@ -40,7 +41,7 @@
 | `paste-connector-chrome.zip`、`paste-connector-firefox.zip` | 按下方[浏览器插件](#浏览器插件)说明载入，并与同一台电脑上的 Paste 配对。 |
 | `SHA256SUMS` | 在下载目录运行 `sha256sum --ignore-missing -c SHA256SUMS`，核对已下载文件。 |
 
-Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。当前发布目标为 Linux x64 和 Android ARM64。仓库还包含 Windows 和 macOS 工程，未提供这两个平台的验证包。
+Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。自动发布的应用包包括 Linux x64 和 Android ARM64。[Windows x64](#windows-x64) 可单独构建。拿到 `Paste-windows-x64.zip` 后请完整解压，运行 `Paste\paste_app.exe`，保留同目录下的 DLL 和 `data` 文件夹。
 
 ## 环境配置
 
@@ -52,7 +53,7 @@ Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。当前发布目标
 sudo apt update
 sudo apt install -y git curl unzip xz-utils zip build-essential clang cmake \
   ninja-build pkg-config libgtk-3-dev libglib2.0-dev desktop-file-utils \
-  fonts-noto-cjk libgdk-pixbuf2.0-bin librsvg2-common
+  fonts-noto-cjk libgdk-pixbuf2.0-bin librsvg2-common icoutils
 
 git clone https://github.com/RippyKuang/Paste.git
 cd Paste
@@ -106,6 +107,21 @@ cargo build --manifest-path rust/Cargo.toml --locked --release -p paste_ffi
 ```
 
 运行 `./scripts/run_linux.sh --install-launcher` 可构建发布版并添加到当前用户的应用菜单。启动器指向本仓库中的构建目录，移动目录或清理构建文件后需要重新生成。
+
+### Windows x64
+
+在 Windows x64 上安装 Flutter、Rust 的 MSVC 工具链，以及 Visual Studio 的「使用 C++ 的桌面开发」工作负载。在仓库根目录打开 PowerShell，先编译 Rust 核心。Windows 工程会把 `paste_ffi.dll` 复制到程序目录。
+
+```powershell
+flutter doctor -v
+cargo build --manifest-path rust/Cargo.toml --locked --release -p paste_ffi
+Set-Location app
+flutter pub get --enforce-lockfile
+flutter build windows --release --no-pub
+.\build\windows\x64\runner\Release\paste_app.exe
+```
+
+分发时复制整个 `app\build\windows\x64\runner\Release` 目录。文库保存在当前用户的 `%APPDATA%\dev.paste\paste_app\paste_vault` 中。
 
 ### Android
 

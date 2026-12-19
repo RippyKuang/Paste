@@ -185,14 +185,37 @@ class _InlineNoteEditorState extends State<InlineNoteEditor> {
     return Focus(
       canRequestFocus: false,
       onKeyEvent: (_, event) {
+        final keys = HardwareKeyboard.instance;
+        if (event.logicalKey == LogicalKeyboardKey.tab &&
+            (event is KeyDownEvent || event is KeyRepeatEvent) &&
+            !keys.isControlPressed &&
+            !keys.isMetaPressed &&
+            !keys.isAltPressed) {
+          final controller = _text!;
+          if (!controller.value.composing.isCollapsed) {
+            // Leave candidate selection to the IME without traversing focus.
+            return KeyEventResult.skipRemainingHandlers;
+          }
+          final next = controller.indented(outdent: keys.isShiftPressed);
+          if (next != controller.value) {
+            // Use the same undo, onChanged and caret handling as normal typing.
+            final editor = widget.focusNode.context
+                ?.findAncestorStateOfType<EditableTextState>();
+            if (editor == null) return KeyEventResult.ignored;
+            editor.userUpdateTextEditingValue(
+              next,
+              SelectionChangedCause.keyboard,
+            );
+          }
+          return KeyEventResult.handled;
+        }
         // Immediately after insertion Ctrl+Z still means undo insertion.
         // Once typing starts the field's native undo manager takes precedence.
         if (!_typed &&
             event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.keyZ &&
-            (HardwareKeyboard.instance.isControlPressed ||
-                HardwareKeyboard.instance.isMetaPressed) &&
-            !HardwareKeyboard.instance.isShiftPressed) {
+            (keys.isControlPressed || keys.isMetaPressed) &&
+            !keys.isShiftPressed) {
           vm.undo();
           return KeyEventResult.handled;
         }

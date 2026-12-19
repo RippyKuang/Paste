@@ -90,7 +90,7 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "dev.paste" "\0"
-            VALUE "FileDescription", "paste_app" "\0"
+            VALUE "FileDescription", "Paste" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "paste_app" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 dev.paste. All rights reserved." "\0"

@@ -8,6 +8,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../../data/services/android_platform_service.dart';
 import '../../../../domain/models/canvas_models.dart';
@@ -15,10 +16,12 @@ import '../../../../domain/models/pdf_text.dart';
 import '../../../core/responsive.dart';
 import '../../../core/theme.dart';
 import '../view_models/canvas_view_model.dart';
+import '../view_models/pdf_links.dart';
 import '../widgets/canvas_painters.dart';
 import '../widgets/canvas_search_bar.dart';
 import '../widgets/canvas_settings_dialog.dart';
 import '../widgets/canvas_toolbar.dart';
+import '../widgets/pdf_link_preview.dart';
 import '../widgets/mobile_margin_notes_sheet.dart';
 import '../widgets/inline_note_editor.dart';
 import '../widgets/pdf_selection_toolbar.dart';
@@ -99,11 +102,16 @@ class SpatialCanvasScreen extends StatefulWidget {
     required this.viewModel,
     required this.onBackToLibrary,
     this.isActiveTab = true,
+    this.openWebLink = _openWebLink,
   });
 
   final CanvasViewModel viewModel;
   final VoidCallback onBackToLibrary;
   final bool isActiveTab;
+  final Future<bool> Function(Uri) openWebLink;
+
+  static Future<bool> _openWebLink(Uri url) =>
+      launchUrl(url, mode: LaunchMode.externalApplication);
 
   @override
   State<SpatialCanvasScreen> createState() => _SpatialCanvasScreenState();
@@ -151,6 +159,13 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
 
   ({Duration time, Offset pos, PointerDeviceKind kind})? _lastTextTap;
 
+  PdfLinkHit? _pressedLink;
+  PdfLinkHit? _previewHit;
+  String? _preview;
+  Timer? _previewTimer;
+  Timer? _dismissTimer;
+  int _linkRequest = 0;
+
   // Dynamic hover cursor feedback
   MouseCursor _hoverCursor = SystemMouseCursors.basic;
 
@@ -174,6 +189,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isActiveTab != widget.isActiveTab) {
       _stopWheel();
+      _clearPreview(rebuild: false);
       if (widget.isActiveTab) _focusNode.requestFocus();
       _scheduleSyncStylusOverlay();
     }
@@ -225,7 +241,10 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
 
   void _setMenuOpen(bool open) {
     if (!mounted) return;
-    if (open) _stopWheel();
+    if (open) {
+      _stopWheel();
+      _clearPreview(rebuild: false);
+    }
     setState(() => _modalOpenCount += open ? 1 : -1);
     if (Platform.isAndroid && widget.isActiveTab) _syncAndroidStylusOverlay();
   }
@@ -240,6 +259,12 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   }
 
   void _onVmChanged() {
+    if (_previewHit != null &&
+        (_previewAnchor != vm.linkBounds(_previewHit!) ||
+            _previewTool != vm.tool ||
+            vm.sidebarOpen && _sidebarOverlay)) {
+      _clearPreview(rebuild: false);
+    }
     final msg = vm.toastMessage;
     if (msg != null && mounted) {
       vm.clearToast();
@@ -264,6 +289,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
 
   @override
   void dispose() {
+    _clearPreview(rebuild: false);
     _wheelTicker.dispose();
     vm.removeListener(_onVmChanged);
     if (Platform.isAndroid) {
@@ -431,6 +457,14 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
           }
           break;
         case LogicalKeyboardKey.escape:
+          if (_previewHit != null) {
+            _clearPreview();
+            return KeyEventResult.handled;
+          }
+          if (vm.reference != null) {
+            _backFromLink();
+            return KeyEventResult.handled;
+          }
           if (vm.editingNote != null) {
             vm.closeNoteEditor();
             return KeyEventResult.handled;
@@ -616,6 +650,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
 
   void _updateViewport(BuildContext context, Size size, bool sidebarChanged) {
     if (size.isEmpty || (_initialized && _viewportSize == size)) return;
+    _clearPreview(rebuild: false);
     final previous = _viewportSize;
     _viewportSize = size;
     if (!_initialized) {
@@ -691,6 +726,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
               cursor: _computeEffectiveCursor(),
               onHover: _handlePointerHover,
               onExit: (_) {
+                _dismissPreviewSoon();
                 vm.updateEraserCursor(null);
                 vm.setHoveredNoteId(null);
               },
@@ -755,9 +791,144 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
               vm: vm,
               viewportSize: _viewportSize,
             ),
+          if (widget.isActiveTab && _previewHit != null && _preview != null)
+            if (vm.linkBounds(_previewHit!) case final rect?) ...[
+              Positioned.fromRect(
+                rect: rect,
+                child: const IgnorePointer(
+                  child: ColoredBox(color: Color(0x40609FFF)),
+                ),
+              ),
+              PdfLinkPreview(
+                bounds: rect,
+                viewport: _viewportSize,
+                text: _preview!,
+                external: _previewHit!.mark.url != null,
+                onTap: () {
+                  if (_previewHit case final hit?) unawaited(_followLink(hit));
+                },
+                onEnter: () => _dismissTimer?.cancel(),
+                onExit: _dismissPreviewSoon,
+              ),
+            ],
+          if (widget.isActiveTab && vm.linkOriginPage != null)
+            Positioned(
+              left: 12,
+              bottom: 12,
+              child: Material(
+                color: PasteColors.surface,
+                elevation: 3,
+                borderRadius: BorderRadius.circular(22),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton.icon(
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: Text('返回第 ${vm.linkOriginPage! + 1} 页'),
+                      onPressed: _backFromLink,
+                    ),
+                    IconButton(
+                      tooltip: '关闭跳转定位',
+                      icon: const Icon(Icons.close_rounded, size: 17),
+                      onPressed: () => vm.closeLink(_viewportSize),
+                    ),
+                  ],
+                ),
+              ),
+            ),
         ],
       ),
     );
+  }
+
+  void _backFromLink() {
+    _stopWheel();
+    _clearPreview();
+    vm.closeLink(_viewportSize, goBack: true);
+    _focusNode.requestFocus();
+  }
+
+  Rect? _previewAnchor;
+  CanvasTool? _previewTool;
+
+  void _clearPreview({bool rebuild = true}) {
+    _linkRequest++;
+    _previewTimer?.cancel();
+    _dismissTimer?.cancel();
+    _previewHit = null;
+    final visible = _preview != null;
+    _preview = null;
+    if (visible && mounted && rebuild) setState(() {});
+  }
+
+  void _dismissPreviewSoon() {
+    if (_previewHit == null || _dismissTimer?.isActive == true) return;
+    // Allow the mouse to cross the small gap between the number and popup.
+    _dismissTimer = Timer(const Duration(milliseconds: 120), _clearPreview);
+  }
+
+  void _previewLink(PdfLinkHit hit, {bool touch = false}) {
+    _dismissTimer?.cancel();
+    if (_previewHit == hit) return;
+    _clearPreview();
+    _previewHit = hit;
+    final request = _linkRequest;
+    _previewAnchor = vm.linkBounds(hit);
+    _previewTool = vm.tool;
+    _previewTimer = Timer(Duration(milliseconds: touch ? 450 : 160), () async {
+      if (touch) _pressedLink = null;
+      if (hit.mark.url case final url?) {
+        setState(() => _preview = url.toString());
+        return;
+      }
+      final entry = await vm.resolveLink(
+        hit,
+        cancelled: () => request != _linkRequest,
+      );
+      if (!mounted || request != _linkRequest || entry == null) return;
+      setState(() => _preview = vm.linkLabel(hit, entry));
+    });
+  }
+
+  Future<void> _followLink(PdfLinkHit hit) async {
+    _stopWheel();
+    _clearPreview();
+    if (hit.mark.url case final url?) {
+      if (!isPdfWebLink(url)) return;
+      try {
+        if (await widget.openWebLink(url)) return;
+      } catch (_) {
+        // No external browser registered for this device.
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('无法打开外部链接'),
+          action: SnackBarAction(
+            label: '复制网址',
+            onPressed: () =>
+                Clipboard.setData(ClipboardData(text: url.toString())),
+          ),
+        ),
+      );
+      return;
+    }
+    final request = _linkRequest;
+    final anchor = vm.linkBounds(hit);
+    final tool = vm.tool;
+    final entry = await vm.resolveLink(
+      hit,
+      cancelled: () => request != _linkRequest,
+    );
+    if (!mounted ||
+        request != _linkRequest ||
+        !widget.isActiveTab ||
+        vm.linkBounds(hit) != anchor ||
+        vm.tool != tool ||
+        entry == null) {
+      return;
+    }
+    vm.followLink(hit, entry, _viewportSize);
   }
 
   MouseCursor _computeEffectiveCursor() {
@@ -802,6 +973,21 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     }
 
     if (_dragKind != _ActiveDragKind.none) return;
+    PdfLinkHit? link;
+    if (!_spacePressed &&
+        !_wheelTicker.isActive &&
+        (vm.tool == CanvasTool.panSelect || vm.tool == CanvasTool.textSelect)) {
+      link = _pdfLinkAt(event.localPosition);
+    }
+    if (link != null) {
+      vm.setHoveredNoteId(null);
+      _previewLink(link);
+      if (_hoverCursor != SystemMouseCursors.click) {
+        setState(() => _hoverCursor = SystemMouseCursors.click);
+      }
+      return;
+    }
+    _dismissPreviewSoon();
 
     if (vm.tool == CanvasTool.lasso) {
       final world = vm.screenToWorld(event.localPosition);
@@ -876,6 +1062,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     if (event is! PointerScrollEvent || event.scrollDelta == Offset.zero) {
       return;
     }
+    _clearPreview();
     final ctrl =
         HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
@@ -957,8 +1144,22 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     }
   }
 
+  PdfLinkHit? _pdfLinkAt(Offset pos, {bool touch = false}) {
+    final hit = vm.pdfLinkAt(pos, touch: touch);
+    if (hit == null) return null;
+    final point = vm.screenToWorld(pos);
+    if (vm.hitTestHighlight(point.dx, point.dy) != null ||
+        vm.hitTestLassoSelection(point.dx, point.dy) != null ||
+        vm.hitTestNotes(point.dx, point.dy) != null ||
+        vm.hitTestImages(point.dx, point.dy) != null) {
+      return null;
+    }
+    return hit;
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     _stopWheel();
+    _clearPreview();
     _focusNode.requestFocus();
 
     final isStylus =
@@ -1034,6 +1235,21 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       _dragKind = _ActiveDragKind.drawLasso;
       vm.beginLasso(event.localPosition);
       return;
+    }
+
+    final touch = event.kind == PointerDeviceKind.touch;
+    if (!isMiddleOrSpace &&
+        (vm.tool == CanvasTool.textSelect ||
+            vm.tool == CanvasTool.panSelect ||
+            touch && vm.fingerAction != FingerAction.useTool)) {
+      final link = _pdfLinkAt(event.localPosition, touch: touch);
+      if (link != null) {
+        vm.clearTextSelection();
+        _dragKind = _ActiveDragKind.tapText;
+        _pressedLink = link;
+        if (touch) _previewLink(link, touch: true);
+        return;
+      }
     }
 
     // Wait for pointer-up to distinguish a click on existing text markup
@@ -1227,6 +1443,8 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       final touch = event.kind == PointerDeviceKind.touch;
       final slop = touch ? kTouchSlop : 3.0;
       if ((event.localPosition - prev).distance < slop) return;
+      _pressedLink = null;
+      _clearPreview();
       vm.clearTextSelection();
       if (touch && vm.fingerAction == FingerAction.erase) {
         _dragKind = _ActiveDragKind.eraseInk;
@@ -1334,7 +1552,14 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     }
     final prevTap = _lastTextTap;
     _lastTextTap = null;
-    if (!cancel &&
+    if (_pressedLink case final link?) {
+      final touch = event.kind == PointerDeviceKind.touch;
+      if (!cancel && _pdfLinkAt(event.localPosition, touch: touch) == link) {
+        unawaited(_followLink(link));
+      } else {
+        _clearPreview();
+      }
+    } else if (!cancel &&
         vm.tool == CanvasTool.textSelect &&
         _dragKind == _ActiveDragKind.tapText) {
       final slop = event.kind == PointerDeviceKind.mouse ? 6.0 : kTouchSlop;
@@ -1356,6 +1581,8 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   }
 
   void _finishDrag({required bool cancel}) {
+    _pressedLink = null;
+    if (cancel) _clearPreview();
     final lastPos = _lastPointerPos;
     _dragPointer = null;
     final kind = _dragKind;

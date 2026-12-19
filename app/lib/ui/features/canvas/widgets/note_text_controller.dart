@@ -33,9 +33,39 @@ class NoteTextController extends TextEditingController {
   Timer? _debounce;
   int _generation = 0;
 
+  static final _leadingIndent = RegExp(r'\t| {1,4}');
+
+  TextEditingValue indented({required bool outdent}) {
+    const indent = '    ';
+    final range = selection;
+    if (!range.isValid) return value;
+    if (range.isCollapsed && !outdent) return value.replaced(range, indent);
+
+    int lineStart(int offset) =>
+        offset == 0 ? 0 : text.lastIndexOf('\n', offset - 1) + 1;
+    final first = lineStart(range.start);
+    // A selection ending at the start of a line excludes that line.
+    var line = lineStart(range.isCollapsed ? range.end : range.end - 1);
+    var result = value;
+    // Work backwards to keep earlier offsets valid. replaced() moves both
+    // ends of the selection, including when the user selected backwards.
+    while (true) {
+      if (outdent) {
+        final prefix = _leadingIndent.matchAsPrefix(text, line);
+        if (prefix != null) {
+          result = result.replaced(TextRange(start: line, end: prefix.end), '');
+        }
+      } else {
+        result = result.replaced(TextRange.collapsed(line), indent);
+      }
+      if (line == first) return result;
+      line = lineStart(line - 1);
+    }
+  }
+
   // Fences, code spans and escaped dollars take precedence over math.
   static final _runs = RegExp(
-    r'\n|^(#{1,4}|={1,6}|>|[-*]) |'
+    r'\n|^([ \t]*)(#{1,4}|={1,6}|>|[-*]) |'
     r'\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]+\x60|\\\$|'
     r'\$\$[\s\S]+?\$\$|\$\s[^$]*?\s\$|\$(?:\\\$|[^$\n])+\$|'
     r'#[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\])?|'
@@ -196,18 +226,20 @@ class NoteTextController extends TextEditingController {
         base = null;
         continue;
       }
-      if (m[1] case final token?) {
+      if (m[2] case final token?) {
+        final start = a + m[1]!.length;
+        add(a, start);
         final heading = token.startsWith(markdown ? '#' : '=');
         final quote = markdown && token == '>';
         final bullet = token == '-' || (markdown && token == '*');
-        if (active(a - 1, b)) {
-          add(a, b, marker);
+        if (active(start - 1, b)) {
+          add(start, b, marker);
         } else if (bullet || quote) {
           parts.add(TextSpan(text: quote ? '│ ' : '• ', style: marker));
         } else if (heading) {
-          hide(b - a);
+          hide(b - start);
         } else {
-          add(a, b);
+          add(start, b);
         }
         if (heading) {
           final scale = switch (token.length) {

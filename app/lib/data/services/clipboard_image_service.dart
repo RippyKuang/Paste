@@ -1,9 +1,15 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-/// Lightweight cross-desktop clipboard image reader (Linux Wayland/X11 + macOS).
+import 'windows_clipboard.dart';
+
+/// Reads an image on demand, without changing the clipboard.
 class ClipboardImageService {
   Future<({Uint8List bytes, String ext})?> readClipboardImage() async {
+    if (Platform.isWindows) {
+      final bytes = await readWindowsClipboardPng();
+      return bytes == null ? null : (bytes: bytes, ext: 'png');
+    }
     if (!Platform.isLinux) return null;
 
     // 1. Try Wayland wl-paste

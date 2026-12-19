@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert' show jsonEncode;
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
@@ -21,6 +22,7 @@ import '../../../../domain/models/pdf_text.dart';
 import '../../../core/responsive.dart';
 import 'canvas_history.dart';
 import 'canvas_search.dart';
+import 'pdf_links.dart';
 import 'pdf_page_cache.dart';
 import 'pdf_outline.dart';
 
@@ -277,6 +279,9 @@ class CanvasViewModel extends ChangeNotifier {
     _tileRequest?.cancel();
     _clearHighResTile();
     _sources = pages;
+    _pdfLinks?.dispose();
+    _linkVisit = null;
+    _pdfLinks = PdfLinkIndex(pages, _readTextForLookup);
     _pageMetrics = [
       for (final (i, p) in pages.indexed)
         PdfPageMetrics(
@@ -715,6 +720,7 @@ class CanvasViewModel extends ChangeNotifier {
       if (pages[active].id != oldId) _restoreSheetView(pages[active].id);
     }
     _resetTextSelection();
+    _linkVisit = null;
     _noteBeforeDrag = null;
     _imageBeforeDrag = null;
     _strokesBeforeDrag = null;
@@ -1255,6 +1261,7 @@ class CanvasViewModel extends ChangeNotifier {
     _lastViewportSize = viewportSize;
     if (pageIndex < 0 || pageIndex >= _layout.pages.length) return;
     _resetTextSelection();
+    _linkVisit = null;
     _endNoteSelection();
     if (_layout.activeSheet != null) {
       _switchSheet(pageIndex);
@@ -1481,9 +1488,12 @@ class CanvasViewModel extends ChangeNotifier {
     if (page == null) return null;
     try {
       final raw = await page.loadText();
-      if (cache && raw != null && !_disposed && _sources == sources) {
-        _pdfPageTexts[pageIndex] = raw;
-        if (raw.fullText.trim().isNotEmpty) {
+      if (cache && !_disposed && _sources == sources) {
+        // Image-only pages can still contain explicit URI and GoTo links.
+        final text = raw ?? PdfPageRawText('', const []);
+        _pdfPageTexts[pageIndex] = text;
+        unawaited(_pdfLinks?.prepare(pageIndex, text));
+        if (raw != null && raw.fullText.trim().isNotEmpty) {
           unawaited(_repo.indexPdfPageText(item.id, pageIndex, raw.fullText));
         }
       }
@@ -1494,6 +1504,124 @@ class CanvasViewModel extends ChangeNotifier {
     } finally {
       if (cache && _sources == sources) _pdfTextsInFlight.remove(pageIndex);
     }
+  }
+
+  // Share visible text with selection. Offscreen lookups should not retain
+  // glyph arrays or write the entire PDF into the library index.
+  Future<PdfPageRawText?> _readTextForLookup(int source) async =>
+      _pdfPageTexts[source] ??
+      await (_pdfTextsInFlight[source] ??
+          _loadPdfPageText(source, cache: false));
+
+  PdfLinkIndex? _pdfLinks;
+  ({int pageIndex, PdfLinkTarget entry, ui.Offset origin, int fromPage})?
+  _linkVisit;
+  int? get linkOriginPage => _linkVisit?.fromPage;
+  int? get referencePage => _linkVisit?.pageIndex;
+  PdfLinkTarget? get reference => _linkVisit?.entry;
+
+  PdfLinkHit? pdfLinkAt(ui.Offset pos, {bool touch = false}) {
+    final world = screenToWorld(pos);
+    final hit = _layout.worldToPageLocal(world.dx, world.dy);
+    if (hit == null) return null;
+    final source = _layout.pages[hit.pageIndex].pdfIndex;
+    if (source == null || _pdfLinks == null) return null;
+    final p = ui.Offset(hit.localX, hit.localY);
+    final slop = (touch ? 6 : 1) / _zoom;
+    PdfReaderLink? closest;
+    var distance = double.infinity;
+    for (final mark in _pdfLinks!.onPage(source)) {
+      if (!mark.bounds.inflate(slop).contains(p)) continue;
+      final d = (mark.bounds.center - p).distanceSquared;
+      if (mark.bounds.contains(p)) {
+        return (pageIndex: hit.pageIndex, mark: mark);
+      }
+      if (d < distance) {
+        closest = mark;
+        distance = d;
+      }
+    }
+    if (closest == null) return null;
+    return (pageIndex: hit.pageIndex, mark: closest);
+  }
+
+  ui.Rect? linkBounds(PdfLinkHit hit) {
+    final page = _layout.pages.elementAtOrNull(hit.pageIndex);
+    if (page == null || page.pdfIndex != hit.mark.source) return null;
+    final rect = hit.mark.bounds;
+    final pdf = page.pdfWorldRect;
+    return worldToScreen(pdf.x + rect.left, pdf.y + rect.top) &
+        (rect.size * _zoom);
+  }
+
+  Future<PdfLinkTarget?> resolveLink(
+    PdfLinkHit hit, {
+    bool Function()? cancelled,
+  }) async {
+    final index = _pdfLinks;
+    final entry = await index?.resolve(hit.mark, cancelled: cancelled);
+    if (_disposed ||
+        index != _pdfLinks ||
+        entry == null ||
+        linkBounds(hit) == null ||
+        !_layout.pages.any((p) => p.pdfIndex == entry.source)) {
+      return null;
+    }
+    return entry;
+  }
+
+  PageLayout? _linkPage(PdfLinkHit hit, PdfLinkTarget entry) {
+    final matches = _layout.pages.where((p) => p.pdfIndex == entry.source);
+    return matches.where((p) => p.pageIndex >= hit.pageIndex).firstOrNull ??
+        matches.firstOrNull;
+  }
+
+  String linkLabel(PdfLinkHit hit, PdfLinkTarget entry) {
+    if (entry.text.isNotEmpty) return entry.text;
+    final page = _linkPage(hit, entry);
+    return page == null ? '' : '跳转到第 ${page.pageIndex + 1} 页';
+  }
+
+  void followLink(PdfLinkHit hit, PdfLinkTarget entry, Size size) {
+    if (_disposed || linkBounds(hit) == null) return;
+    final page = _linkPage(hit, entry);
+    if (page == null) return;
+    _resetTextSelection();
+    _endNoteSelection();
+    _linkVisit = (
+      pageIndex: page.pageIndex,
+      entry: entry,
+      origin: screenToWorld(size.center(ui.Offset.zero)),
+      fromPage: hit.pageIndex,
+    );
+    _switchSheet(page.pageIndex);
+    final pdf = page.pdfWorldRect;
+    if (entry.point case final point?) {
+      _revealRect(
+        ui.Rect.fromLTWH(pdf.x + point.dx, pdf.y + point.dy, 1, 1),
+        size,
+      );
+      return;
+    }
+    // Anchor the start, even if a long entry continues in another column.
+    final rect = entry.blocks.first.toUiRect();
+    _revealRect(rect.shift(ui.Offset(pdf.x, pdf.y)), size);
+  }
+
+  void closeLink(Size size, {bool goBack = false}) {
+    final visit = _linkVisit;
+    if (visit == null) return;
+    _linkVisit = null;
+    if (goBack) {
+      _resetTextSelection();
+      _endNoteSelection();
+      _switchSheet(visit.fromPage);
+      _pan = size.center(ui.Offset.zero) - visit.origin * _zoom;
+      _clearHighResTile();
+      ensureVisiblePagesRendered(size);
+      _scheduleHighResLod(size);
+    }
+    notifyListeners();
   }
 
   // One query owns its results. Closing find or replacing the query also
@@ -1528,12 +1656,7 @@ class CanvasViewModel extends ChangeNotifier {
         if (_disposed || search != _search) return;
         final source = page.pdfIndex;
         if (source == null) continue;
-        // Share visible pages with selection. For unvisited pages retain only
-        // the matching line boxes, not a glyph array for the entire document.
-        final raw =
-            _pdfPageTexts[source] ??
-            await (_pdfTextsInFlight[source] ??
-                _loadPdfPageText(source, cache: false));
+        final raw = await _readTextForLookup(source);
         if (_disposed || search != _search) return;
         final previous = search.count;
         if (raw != null) search.addPdfPage(page, raw);
@@ -1555,6 +1678,7 @@ class CanvasViewModel extends ChangeNotifier {
     final search = _search;
     if (search == null || search.count == 0) return;
     search.move(delta);
+    _linkVisit = null;
     final hit = search.current!;
     final size = viewportSize ?? _lastViewportSize;
     _resetTextSelection();
@@ -1570,6 +1694,10 @@ class CanvasViewModel extends ChangeNotifier {
       final origin = page.pdfWorldRect;
       target = hit.lines.first.toUiRect().shift(ui.Offset(origin.x, origin.y));
     }
+    _revealRect(target, size);
+  }
+
+  void _revealRect(ui.Rect target, Size size) {
     // Keep the horizontal reading position when the hit already fits.
     var x = _pan.dx;
     if (target.left * _zoom + x < 8 ||
@@ -3408,14 +3536,29 @@ class CanvasViewModel extends ChangeNotifier {
   Future<void> pasteClipboardImage(Size viewportSize) async {
     final target = _imageTarget(viewportSize);
     if (target == null) return;
-    final clip = await _clipboard.readClipboardImage();
-    if (clip == null) {
-      _flash('剪贴板中未检测到图片（Linux 需安装 wl-paste 或 xclip）');
-      return;
+    try {
+      final clip = await _clipboard.readClipboardImage();
+      if (_disposed) return;
+      if (clip == null) {
+        _flash(
+          defaultTargetPlatform == TargetPlatform.linux
+              ? '剪贴板中未检测到图片（Linux 需安装 wl-paste 或 xclip）'
+              : '剪贴板中没有可粘贴的图片，请先复制图片或截图',
+        );
+        return;
+      }
+      final stored = await _repo.putImageBytes(clip.bytes, ext: clip.ext);
+      await _insertStoredImage(
+        stored.sha256,
+        stored.ext,
+        stored.path,
+        target,
+        bytes: clip.bytes,
+      );
+      if (!_disposed) _flash('已从剪贴板粘贴图片');
+    } catch (_) {
+      if (!_disposed) _flash('粘贴图片失败，请重新复制后再试');
     }
-    final stored = await _repo.putImageBytes(clip.bytes, ext: clip.ext);
-    await _insertStoredImage(stored.sha256, stored.ext, stored.path, target);
-    _flash('已从剪贴板粘贴图片');
   }
 
   Future<void> addImageFile(String filePath, Size viewportSize) async {
@@ -3430,20 +3573,33 @@ class CanvasViewModel extends ChangeNotifier {
     String sha256,
     String ext,
     String diskPath,
-    ui.Offset target,
-  ) async {
+    ui.Offset target, {
+    Uint8List? bytes,
+  }) async {
     final mapped = _layout.worldToPageLocal(target.dx, target.dy);
     if (mapped == null) return;
 
-    var aspect = 1.5;
-    try {
-      final rawBytes = await File(diskPath).readAsBytes();
-      final codec = await ui.instantiateImageCodec(rawBytes);
-      final frame = await codec.getNextFrame();
-      aspect = frame.image.width / math.max(1, frame.image.height);
-      _decodedImages['$sha256.$ext'] = frame.image;
-      codec.dispose();
-    } catch (_) {}
+    final key = '$sha256.$ext';
+    var image = _decodedImages[key];
+    if (image == null) {
+      try {
+        final rawBytes = bytes ?? await File(diskPath).readAsBytes();
+        final codec = await ui.instantiateImageCodec(rawBytes);
+        try {
+          image = (await codec.getNextFrame()).image;
+        } finally {
+          codec.dispose();
+        }
+        if (_disposed) {
+          image.dispose();
+          return;
+        }
+        _decodedImages[key] = image;
+      } catch (_) {
+        if (bytes != null) rethrow;
+      }
+    }
+    final aspect = image == null ? 1.5 : image.width / image.height;
 
     final widthPt = math.min(320.0, 560.0 * aspect);
     final heightPt = widthPt / aspect;
@@ -3546,6 +3702,7 @@ class CanvasViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _pdfLinks?.dispose();
     outlineProgress.dispose();
     _searchDebounce?.cancel();
     translator.removeListener(notifyListeners);

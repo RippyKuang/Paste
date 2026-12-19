@@ -81,6 +81,12 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# The Dart FFI loader looks beside the executable in a distributed build.
+set(PASTE_RUST_DLL "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/target/release/paste_ffi.dll"
+    CACHE FILEPATH "Path to the compiled Paste Rust library")
+install(FILES "${PASTE_RUST_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
