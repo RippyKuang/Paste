@@ -311,6 +311,11 @@ impl PasteVault {
         Ok(items.into_iter().filter(|i| !i.deleted).collect())
     }
 
+    /// Read both sets under one lock so restoring an item mid-scan can't hide it.
+    pub fn list_items_including_trash(&self) -> Result<Vec<Item>> {
+        self.catalog.lock().list_items()
+    }
+
     pub fn get_item(&self, item_id: &str) -> Result<Option<Item>> {
         let items = self.catalog.lock().list_items()?;
         Ok(items
@@ -461,6 +466,13 @@ impl PasteVault {
 
     pub fn get_canvas(&self, item_id: &str) -> Result<CanvasState> {
         self.with_canvas(item_id, false, |c| Ok(c.snapshot()))
+    }
+
+    pub fn canvas_attachments(
+        &self,
+        item_id: &str,
+    ) -> Result<paste_crdt::canvas::CanvasAttachments> {
+        self.with_canvas(item_id, false, |c| Ok(c.attachments()))
     }
 
     pub fn update_pdf_page_count(&self, item_id: &str, count: u32) -> Result<()> {

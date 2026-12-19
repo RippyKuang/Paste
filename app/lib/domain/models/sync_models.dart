@@ -44,6 +44,7 @@ class SyncConfigModel {
     this.autoSync = true,
     this.autoSyncIntervalSec = 60,
     this.exportOpenMirror = true,
+    this.autoCleanup = false,
     this.blobCachePolicy = BlobCachePolicy.full,
     this.compactionThreshold = 30,
   });
@@ -56,6 +57,7 @@ class SyncConfigModel {
   final bool autoSync;
   final int autoSyncIntervalSec;
   final bool exportOpenMirror;
+  final bool autoCleanup;
   final BlobCachePolicy blobCachePolicy;
   final int compactionThreshold;
 
@@ -68,6 +70,7 @@ class SyncConfigModel {
     autoSync: (j['autoSync'] as bool?) ?? true,
     autoSyncIntervalSec: (j['autoSyncIntervalSec'] as num?)?.toInt() ?? 60,
     exportOpenMirror: (j['exportOpenMirror'] as bool?) ?? true,
+    autoCleanup: (j['autoCleanup'] as bool?) ?? false,
     blobCachePolicy: BlobCachePolicy.fromWire(j['blobCachePolicy'] as String?),
     compactionThreshold: (j['compactionThreshold'] as num?)?.toInt() ?? 30,
   );
@@ -83,6 +86,7 @@ class SyncConfigModel {
     'autoSync': autoSync,
     'autoSyncIntervalSec': autoSyncIntervalSec,
     'exportOpenMirror': exportOpenMirror,
+    'autoCleanup': autoCleanup,
     'blobCachePolicy': blobCachePolicy.wireValue,
     'compactionThreshold': compactionThreshold,
   };
@@ -99,6 +103,7 @@ class SyncConfigModel {
     bool? autoSync,
     int? autoSyncIntervalSec,
     bool? exportOpenMirror,
+    bool? autoCleanup,
     BlobCachePolicy? blobCachePolicy,
     int? compactionThreshold,
   }) => SyncConfigModel(
@@ -116,6 +121,7 @@ class SyncConfigModel {
     autoSync: autoSync ?? this.autoSync,
     autoSyncIntervalSec: autoSyncIntervalSec ?? this.autoSyncIntervalSec,
     exportOpenMirror: exportOpenMirror ?? this.exportOpenMirror,
+    autoCleanup: autoCleanup ?? this.autoCleanup,
     blobCachePolicy: blobCachePolicy ?? this.blobCachePolicy,
     compactionThreshold: compactionThreshold ?? this.compactionThreshold,
   );
@@ -134,6 +140,12 @@ class SyncReportModel {
     required this.blobsDownloaded,
     required this.exportsWritten,
     required this.pulledAnyChanges,
+    this.uploadedBytes,
+    this.downloadedBytes,
+    this.filesUploaded = 0,
+    this.filesDownloaded = 0,
+    this.attachmentsTrashed = 0,
+    this.cleanupSkipped = false,
   });
 
   final int startedAtMs;
@@ -147,6 +159,12 @@ class SyncReportModel {
   final int blobsDownloaded;
   final int exportsWritten;
   final bool pulledAnyChanges;
+  final int? uploadedBytes;
+  final int? downloadedBytes;
+  final int filesUploaded;
+  final int filesDownloaded;
+  final int attachmentsTrashed;
+  final bool cleanupSkipped;
 
   int get totalPushed => catalogOpsPushed + canvasOpsPushed + blobsUploaded;
   int get totalPulled => catalogOpsPulled + canvasOpsPulled + blobsDownloaded;
@@ -163,7 +181,32 @@ class SyncReportModel {
     blobsDownloaded: (j['blobsDownloaded'] as num?)?.toInt() ?? 0,
     exportsWritten: (j['exportsWritten'] as num?)?.toInt() ?? 0,
     pulledAnyChanges: (j['pulledAnyChanges'] as bool?) ?? false,
+    uploadedBytes: (j['uploadedBytes'] as num?)?.toInt(),
+    downloadedBytes: (j['downloadedBytes'] as num?)?.toInt(),
+    filesUploaded: (j['filesUploaded'] as num?)?.toInt() ?? 0,
+    filesDownloaded: (j['filesDownloaded'] as num?)?.toInt() ?? 0,
+    attachmentsTrashed: (j['attachmentsTrashed'] as num?)?.toInt() ?? 0,
+    cleanupSkipped: (j['cleanupSkipped'] as bool?) ?? false,
   );
+}
+
+class SyncStorageReport {
+  SyncStorageReport.fromJson(Map<String, dynamic> json)
+    : totalFiles = json['totalFiles'] as int,
+      totalBytes = json['totalBytes'] as int,
+      unusedPdfs = json['unusedPdfs'] as int,
+      unusedImages = json['unusedImages'] as int,
+      unusedBytes = json['unusedBytes'] as int,
+      preview = json['preview'] as String,
+      trashed = json['trashed'] as int;
+
+  final int totalFiles;
+  final int totalBytes;
+  final int unusedPdfs;
+  final int unusedImages;
+  final int unusedBytes;
+  final String preview;
+  final int trashed;
 }
 
 class OAuthFlowStatusModel {

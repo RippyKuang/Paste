@@ -20,6 +20,13 @@ pub struct CanvasCrdt {
     order: RwLock<PageOrder>,
 }
 
+/// File references also cover pages that can be restored by page actions.
+#[derive(Default)]
+pub struct CanvasAttachments {
+    pub pdfs: Vec<String>,
+    pub images: Vec<(String, String)>,
+}
+
 impl CanvasCrdt {
     pub fn new(item_id: String) -> Self {
         let doc = LoroDoc::new();
@@ -378,6 +385,36 @@ impl CanvasCrdt {
         images.delete(image_id)?;
         self.doc.commit();
         Ok(())
+    }
+
+    /// A cleanup inventory must not silently use an incomplete chain of updates.
+    pub fn from_updates(item_id: String, updates: &[Vec<u8>]) -> Result<Self> {
+        let canvas = Self::new(item_id);
+        let status = canvas.doc.import_batch(updates)?;
+        anyhow::ensure!(status.pending.is_none(), "云端画布缺少部分更新，请先同步");
+        *canvas.order.write().unwrap() = PageOrder::load(&canvas.doc);
+        Ok(canvas)
+    }
+
+    /// Avoid decoding every stroke or rendering notes to find attachment keys.
+    pub fn attachments(&self) -> CanvasAttachments {
+        let mut refs = CanvasAttachments::default();
+        for source in &self.order.read().unwrap().pdf_sources {
+            refs.pdfs.push(source.sha256.clone());
+        }
+        if let LoroValue::Map(images) = self.doc.get_map("images").get_deep_value() {
+            for image in images.values() {
+                if let LoroValue::Map(fields) = image
+                    && let Some(sha) = val_str(fields.get("imgSha256"))
+                {
+                    refs.images.push((
+                        sha,
+                        val_str(fields.get("ext")).unwrap_or_else(|| "png".into()),
+                    ));
+                }
+            }
+        }
+        refs
     }
 
     // ---- Snapshot Materialization ----

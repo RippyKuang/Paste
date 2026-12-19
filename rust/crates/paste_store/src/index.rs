@@ -928,7 +928,8 @@ impl IndexDb {
             "DELETE FROM sync_doc_state;
              DELETE FROM sync_seen_files;
              DELETE FROM sync_drive_folders;
-             DELETE FROM sync_kv WHERE key = 'drive_start_page_token';",
+             DELETE FROM sync_kv WHERE key IN ('drive_start_page_token', 'attachment_inventory',
+               'attachment_cleanup', 'mirror_exported', 'last_sync_report_json', 'last_sync_at_ms');",
         )?;
         Ok(())
     }

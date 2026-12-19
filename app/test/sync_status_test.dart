@@ -11,6 +11,22 @@ class _SyncSource extends Fake implements SyncRepository {
   String? error;
   int finished = 1;
   int statusReads = 0;
+  bool metered = false;
+  final storageCalls = <String?>[];
+
+  @override
+  Future<SyncStorageReport> manageStorage({String? preview}) async {
+    storageCalls.add(preview);
+    return SyncStorageReport.fromJson({
+      'totalFiles': 113,
+      'totalBytes': 656930362,
+      'unusedPdfs': 83,
+      'unusedImages': 0,
+      'unusedBytes': 439100248,
+      'preview': 'verified set',
+      'trashed': preview == null ? 0 : 83,
+    });
+  }
 
   @override
   Future<SyncStatusModel> getStatus() async {
@@ -24,12 +40,47 @@ class _SyncSource extends Fake implements SyncRepository {
         'pulledAnyChanges': true,
         'finishedAtMs': finished,
         'blobsDownloaded': 3,
+        if (metered) ...{
+          'uploadedBytes': 0,
+          'filesUploaded': 0,
+          'downloadedBytes': 217830114,
+          'filesDownloaded': 30,
+        },
       },
     });
   }
 }
 
 void main() {
+  testWidgets(
+    'Displays file bytes and requires a fresh confirmation before cleanup',
+    (tester) async {
+      final source = _SyncSource()..metered = true;
+      final vm = SyncViewModel(repository: source);
+      addTearDown(vm.dispose);
+      await vm.initialize();
+      await tester.pumpWidget(
+        MaterialApp(home: SyncSettingsDialog(viewModel: vm)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('217.83 MB'), findsOneWidget);
+      final scan = find.text('查看并清理云端附件');
+      await tester.ensureVisible(scan);
+      await tester.tap(scan);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('439.10 MB'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(source.storageCalls, [null]);
+      await tester.tap(scan);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移入回收站（83）'));
+      await tester.pumpAndSettle();
+      expect(source.storageCalls, [null, null, 'verified set']);
+      expect(find.textContaining('已将 83 个附件'), findsOneWidget);
+    },
+  );
+
   testWidgets(
     'Polls without rebuilding and hides stale counts on sync failure',
     (tester) async {

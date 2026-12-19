@@ -499,6 +499,13 @@ impl PasteEngine {
             // ---- Multi-Device Cloud Sync (Google Drive / LocalDir) ----
             "sync_is_running" => Ok(json!(self.sync.is_syncing())),
             "sync_get_status" => Ok(serde_json::to_value(self.sync.get_status()?)?),
+            "sync_storage_scan" => Ok(serde_json::to_value(self.sync.manage_storage(None)?)?),
+            "sync_storage_trash" => {
+                let preview = req_str(&args, "preview")?;
+                Ok(serde_json::to_value(
+                    self.sync.manage_storage(Some(preview))?,
+                )?)
+            }
             "sync_save_config" => {
                 let raw = args.get("config").cloned().unwrap_or(args);
                 let cfg: SyncConfig = serde_json::from_value(raw)?;

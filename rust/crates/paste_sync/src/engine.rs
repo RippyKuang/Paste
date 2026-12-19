@@ -1,3 +1,4 @@
+use crate::attachments::{self, CACHE_KEY, Inventory, References};
 use crate::config::{
     BlobCachePolicy, GoogleAuthTokens, OAuthFlowState, SyncConfig, SyncMode, SyncReport,
     SyncStatusSnapshot,
@@ -8,14 +9,13 @@ use crate::oauth::{
     bind_loopback_listener, build_google_auth_url, exchange_code_for_tokens, generate_pkce_verifier,
     pkce_challenge_s256, wait_for_loopback_code,
 };
-use crate::transport::{RemoteEntry, SyncTransport};
+use crate::transport::{Metered, RemoteEntry, SyncTransport};
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use paste_crdt::VersionVector;
-use paste_model::{ReadingStatus, now_ms};
+use paste_model::now_ms;
 use paste_store::{BlobStore, PasteVault};
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -33,30 +33,48 @@ pub fn run_sync_cycle(
         ..Default::default()
     };
 
-    // 1. Ensure manifest.json exists remotely
-    if transport.read_file("manifest.json")?.is_none() {
-        if let Ok(manifest) = vault.manifest_bytes() {
-            transport.upsert_mutable_file("manifest.json", &manifest, "application/json")?;
-        }
+    let meter = Metered::new(transport);
+    let transport = &meter;
+    let (prev_cursor, saved, exported) = vault.with_index(|idx| {
+        Ok((
+            idx.get_sync_kv("drive_start_page_token")?,
+            idx.get_sync_kv(CACHE_KEY)?,
+            idx.get_sync_kv("mirror_exported")?.is_some(),
+        ))
+    })?;
+    let (changed, next_cursor) = transport.poll_changes_cursor(prev_cursor.as_deref())?;
+    // Only a valid Drive cursor authorizes reusing a remote listing. Local folders
+    // have no change feed. Recheck local references and availability either way.
+    let cached = saved
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Inventory>(s).ok());
+    let scan = changed || prev_cursor.is_none() || next_cursor.is_none() || cached.is_none();
+    let scan_canvases = scan
+        || cached
+            .as_ref()
+            .is_some_and(|c| c.policy != config.blob_cache_policy);
+    let new_target = scan && transport.read_file("manifest.json")?.is_none();
+    if new_target {
+        transport.upsert_mutable_file(
+            "manifest.json",
+            &vault.manifest_bytes()?,
+            "application/json",
+        )?;
     }
 
-    // 2. Check remote changes cursor (O(1) on Google Drive)
-    let prev_cursor = vault.with_index(|idx| idx.get_sync_kv("drive_start_page_token"))?;
-    let (remote_may_have_changes, next_cursor) =
-        transport.poll_changes_cursor(prev_cursor.as_deref())?;
-
-    // 3. Sync Catalog CRDT (`sync/catalog/`)
+    // Merge the catalog before resolving the live set of attachments.
     let cat_stats = sync_crdt_doc(
         vault,
         transport,
         "catalog",
         "sync/catalog",
         config.compaction_threshold,
-        remote_may_have_changes || prev_cursor.is_none(),
+        scan,
         |vv| vault.export_catalog_delta_since(vv),
         || vault.export_catalog_snapshot(),
         || Ok(vault.catalog_vv_bytes()),
         |bytes| vault.import_catalog_bytes(bytes),
+        || Ok(()),
     )?;
     report.catalog_ops_pushed += cat_stats.ops_pushed;
     report.catalog_ops_pulled += cat_stats.ops_pulled;
@@ -65,13 +83,17 @@ pub fn run_sync_cycle(
         report.pulled_any_changes = true;
     }
 
-    // 4. Upload immutable files before publishing canvas references to them.
-    let (up, remote_blobs) = upload_blobs(vault, transport)?;
-    report.blobs_uploaded += up;
+    // Resolve only the cloud inventory here. Merge edits before deciding which files are live.
+    let mut inventory = match cached {
+        Some(list) if !scan => list,
+        _ => Inventory::list(transport)?,
+    };
+    inventory.policy = config.blob_cache_policy;
+    let items = attachments::items(vault)?;
 
-    // 5. Sync Per-Paper Spatial Canvases (`sync/canvases/<itemId>/`)
+    // Sync per-paper canvases, including restorable items in the trash.
     let mut canvas_ids: BTreeSet<String> = vault.list_local_canvas_ids()?.into_iter().collect();
-    if config.blob_cache_policy != BlobCachePolicy::OnDemand {
+    if scan_canvases && config.blob_cache_policy != BlobCachePolicy::OnDemand {
         for entry in transport.list_entries("sync/canvases")? {
             if entry.is_dir && !entry.name.starts_with('.') {
                 canvas_ids.insert(entry.name);
@@ -79,7 +101,7 @@ pub fn run_sync_cycle(
         }
     }
 
-    for item_id in canvas_ids {
+    for item_id in canvas_ids.into_iter().filter(|id| items.contains_key(id)) {
         let doc_key = format!("canvas:{item_id}");
         let rel_dir = format!("sync/canvases/{item_id}");
         let st = sync_crdt_doc(
@@ -88,11 +110,23 @@ pub fn run_sync_cycle(
             &doc_key,
             &rel_dir,
             config.compaction_threshold,
-            remote_may_have_changes || prev_cursor.is_none(),
+            scan_canvases,
             |vv| vault.export_canvas_delta_since(&item_id, vv),
             || vault.export_canvas_snapshot(&item_id),
             || vault.canvas_vv_bytes(&item_id),
             |bytes| vault.import_canvas_bytes(&item_id, bytes),
+            || {
+                // A peer may just have removed an image. Check the merged
+                // references before publishing the local canvas delta.
+                let mut changed = References::default();
+                changed.include(
+                    &items[&item_id],
+                    vault.canvas_attachments(&item_id)?,
+                    config.blob_cache_policy,
+                );
+                report.blobs_uploaded += changed.upload(vault, transport, &mut inventory)?;
+                Ok(())
+            },
         )?;
         report.canvas_ops_pushed += st.ops_pushed;
         report.canvas_ops_pulled += st.ops_pulled;
@@ -102,17 +136,16 @@ pub fn run_sync_cycle(
         }
     }
 
-    // Resolve pinned PDFs after merging the canvases, so the first sync also
-    // downloads files newly inserted on another device.
-    let down = download_blobs(vault, transport, config.blob_cache_policy, remote_blobs)?;
-    report.blobs_downloaded += down;
-    report.pulled_any_changes |= down > 0;
+    // Reconcile local-only files, missing cache entries and policy changes
+    // even when there were no new document operations.
+    let refs = References::local(vault, &items, config.blob_cache_policy)?;
+    report.blobs_uploaded += refs.upload(vault, transport, &mut inventory)?;
+    report.blobs_downloaded = refs.download(vault, transport, Some(&inventory))?;
+    report.pulled_any_changes |= report.blobs_downloaded > 0;
 
-    // 6. Optional Human-Readable Open Mirror (`exports/library.bib` & `exports/notes/...`)
+    // Local folders have no cursor. Its absence does not imply a new library.
     let should_write_exports = config.export_open_mirror
-        && (report.total_pushed() > 0
-            || report.total_pulled() > 0
-            || prev_cursor.is_none());
+        && (report.total_pushed() > 0 || report.total_pulled() > 0 || new_target || !exported);
     if should_write_exports {
         let bundle = vault.generate_open_exports_bundle()?;
         for (rel_path, bytes) in bundle {
@@ -126,9 +159,25 @@ pub fn run_sync_cycle(
         }
     }
 
-    // 7. Persist new changes cursor & timestamp
+    if config.auto_cleanup && !inventory.files.is_empty() {
+        match crate::storage::auto_cleanup(vault, transport, now_ms()) {
+            Ok(count) => report.attachments_trashed = count,
+            Err(_) => report.cleanup_skipped = true,
+        }
+    }
+    meter.record(&mut report);
     report.finished_at_ms = now_ms();
     vault.with_index(|idx| {
+        if should_write_exports {
+            idx.set_sync_kv("mirror_exported", "1")?;
+        } else if !config.export_open_mirror && exported {
+            idx.delete_sync_kv("mirror_exported")?;
+        }
+        if report.attachments_trashed > 0 || report.cleanup_skipped || next_cursor.is_none() {
+            idx.delete_sync_kv(CACHE_KEY)?;
+        } else if scan_canvases || report.blobs_uploaded > 0 {
+            idx.set_sync_kv(CACHE_KEY, &serde_json::to_string(&inventory)?)?;
+        }
         if let Some(ref cursor) = next_cursor {
             idx.set_sync_kv("drive_start_page_token", cursor)?;
         }
@@ -153,18 +202,12 @@ pub fn fetch_item_on_demand(
         ..Default::default()
     };
 
-    if let Some(item) = vault.get_item(item_id)? {
-        if let Some(ref sha) = item.pdf_sha256 {
-            if !vault.blobs().has_pdf(sha) {
-                let rel = format!("blobs/pdf/{sha}.pdf");
-                if let Some(bytes) = transport.read_file(&rel)? {
-                    vault.blobs().put_pdf(&bytes)?;
-                    report.blobs_downloaded += 1;
-                    report.pulled_any_changes = true;
-                }
-            }
-        }
-    }
+    let meter = Metered::new(transport);
+    let transport = &meter;
+    let Some(item) = vault.get_item(item_id)? else {
+        report.finished_at_ms = now_ms();
+        return Ok(report);
+    };
 
     let doc_key = format!("canvas:{item_id}");
     let rel_dir = format!("sync/canvases/{item_id}");
@@ -179,6 +222,7 @@ pub fn fetch_item_on_demand(
         || vault.export_canvas_snapshot(item_id),
         || vault.canvas_vv_bytes(item_id),
         |bytes| vault.import_canvas_bytes(item_id, bytes),
+        || Ok(()),
     )?;
     report.canvas_ops_pushed += st.ops_pushed;
     report.canvas_ops_pulled += st.ops_pulled;
@@ -187,30 +231,15 @@ pub fn fetch_item_on_demand(
         report.pulled_any_changes = true;
     }
 
-    // Download any spatial image blobs referenced inside this canvas
-    if let Ok(canvas) = vault.get_canvas(item_id) {
-        for source in &canvas.pdf_sources {
-            let sha = &source.sha256;
-            if !vault.blobs().has_pdf(sha) {
-                if let Some(bytes) = transport.read_file(&format!("blobs/pdf/{sha}.pdf"))? {
-                    vault.blobs().put_pdf(&bytes)?;
-                    report.blobs_downloaded += 1;
-                    report.pulled_any_changes = true;
-                }
-            }
-        }
-        for img in &canvas.images {
-            if !vault.blobs().has_image(&img.img_sha256, &img.ext) {
-                let rel = format!("blobs/img/{}.{}", img.img_sha256, img.ext);
-                if let Some(bytes) = transport.read_file(&rel)? {
-                    vault.blobs().put_image(&bytes, &img.ext)?;
-                    report.blobs_downloaded += 1;
-                    report.pulled_any_changes = true;
-                }
-            }
-        }
-    }
-
+    let mut refs = References::default();
+    refs.include(
+        &item,
+        vault.canvas_attachments(item_id)?,
+        BlobCachePolicy::Full,
+    );
+    report.blobs_downloaded = refs.download(vault, transport, None)?;
+    report.pulled_any_changes |= report.blobs_downloaded > 0;
+    meter.record(&mut report);
     report.finished_at_ms = now_ms();
     Ok(report)
 }
@@ -233,6 +262,7 @@ fn sync_crdt_doc<FDelta, FSnap, FVv, FImport>(
     export_snapshot: FSnap,
     current_vv: FVv,
     import_bytes: FImport,
+    before_push: impl FnOnce() -> Result<()>,
 ) -> Result<DocSyncStats>
 where
     FDelta: Fn(&[u8]) -> Result<Option<Vec<u8>>>,
@@ -330,6 +360,7 @@ where
 
     if let Some(payload) = bytes_to_push {
         if !payload.is_empty() {
+            before_push()?;
             let file_name = format!("ops_{}_{:06}.loro", vault.device().device_id, next_seq);
             let rel_path = format!("{rel_dir}/{file_name}");
             transport.put_immutable_file(&rel_path, &payload, "application/octet-stream")?;
@@ -394,143 +425,6 @@ fn parse_snap_epoch(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("snap_")?;
     let epoch_part = rest.split('_').next()?;
     epoch_part.parse::<u64>().ok()
-}
-
-struct RemoteBlobs {
-    pdfs: HashSet<String>,
-    images: HashSet<String>,
-}
-
-fn upload_blobs(
-    vault: &PasteVault,
-    transport: &dyn SyncTransport,
-) -> Result<(usize, RemoteBlobs)> {
-    let mut uploaded = 0usize;
-
-    let remote_pdfs: HashSet<String> = transport
-        .list_entries("blobs/pdf")?
-        .into_iter()
-        .filter(|e| !e.is_dir)
-        .map(|e| e.name)
-        .collect();
-    let remote_imgs: HashSet<String> = transport
-        .list_entries("blobs/img")?
-        .into_iter()
-        .filter(|e| !e.is_dir)
-        .map(|e| e.name)
-        .collect();
-
-    // 1. Upload local blobs missing remotely
-    for (kind, name, path) in vault.list_local_blobs()? {
-        let already_remote = match kind.as_str() {
-            "pdf" => remote_pdfs.contains(&name),
-            "img" => remote_imgs.contains(&name),
-            _ => true,
-        };
-        if already_remote {
-            continue;
-        }
-        let bytes = fs::read(&path)?;
-        let rel = format!("blobs/{kind}/{name}");
-        let mime = guess_blob_mime(&kind, &name);
-        if transport.put_immutable_file(&rel, &bytes, mime)? {
-            uploaded += 1;
-        }
-    }
-
-    Ok((uploaded, RemoteBlobs { pdfs: remote_pdfs, images: remote_imgs }))
-}
-
-fn download_blobs(
-    vault: &PasteVault,
-    transport: &dyn SyncTransport,
-    policy: BlobCachePolicy,
-    remote: RemoteBlobs,
-) -> Result<usize> {
-    let mut downloaded = 0usize;
-    if policy == BlobCachePolicy::OnDemand {
-        return Ok(0);
-    }
-
-    let pinned_pdf_shas: Option<HashSet<String>> = if policy == BlobCachePolicy::PinnedAndActive {
-        let mut set = HashSet::new();
-        for item in vault.list_all_items()? {
-            if item.deleted {
-                continue;
-            }
-            let active = item.starred
-                || matches!(
-                    item.reading_status,
-                    ReadingStatus::Reading | ReadingStatus::Reproducing
-                );
-            if active {
-                if let Ok(canvas) = vault.get_canvas(&item.id) {
-                    set.extend(canvas.pdf_sources.into_iter().map(|src| src.sha256));
-                }
-                if let Some(sha) = item.pdf_sha256 {
-                    set.insert(sha);
-                }
-            }
-        }
-        Some(set)
-    } else {
-        None
-    };
-
-    for pdf_name in &remote.pdfs {
-        let Some(sha) = pdf_name.strip_suffix(".pdf") else {
-            continue;
-        };
-        if vault.blobs().has_pdf(sha) {
-            continue;
-        }
-        if let Some(ref allowed) = pinned_pdf_shas {
-            if !allowed.contains(sha) {
-                continue;
-            }
-        }
-        let rel = format!("blobs/pdf/{pdf_name}");
-        if let Some(bytes) = transport.read_file(&rel)? {
-            vault.blobs().put_pdf(&bytes)?;
-            downloaded += 1;
-        }
-    }
-
-    for img_name in &remote.images {
-        let Some((sha, ext)) = img_name.rsplit_once('.') else {
-            continue;
-        };
-        if vault.blobs().has_image(sha, ext) {
-            continue;
-        }
-        let rel = format!("blobs/img/{img_name}");
-        if let Some(bytes) = transport.read_file(&rel)? {
-            vault.blobs().put_image(&bytes, ext)?;
-            downloaded += 1;
-        }
-    }
-
-    Ok(downloaded)
-}
-
-fn guess_blob_mime(kind: &str, name: &str) -> &'static str {
-    if kind == "pdf" {
-        return "application/pdf";
-    }
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".svg") {
-        "image/svg+xml"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 // =============================================================================
@@ -607,6 +501,10 @@ impl SyncCoordinator {
 
     pub fn save_config(&self, next: SyncConfig) -> Result<SyncStatusSnapshot> {
         let prev = SyncConfig::load(self.vault.root()).unwrap_or_default();
+        if prev.auto_cleanup != next.auto_cleanup {
+            self.vault
+                .with_index(|idx| idx.delete_sync_kv(crate::storage::CLEANUP_KEY))?;
+        }
         if next.remote_target_changed(&prev) {
             self.vault.with_index(|idx| idx.reset_sync_state())?;
             let mut rt = self.state.lock();
@@ -903,6 +801,23 @@ impl SyncCoordinator {
         res
     }
 
+    pub fn manage_storage(&self, preview: Option<&str>) -> Result<crate::storage::StorageReport> {
+        if self
+            .is_syncing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(anyhow!("已有同步任务正在进行中"));
+        }
+        let result = (|| {
+            let config = SyncConfig::load(self.vault.root())?;
+            let transport = self.build_transport(&config)?;
+            crate::storage::manage(&self.vault, transport.as_ref(), preview)
+        })();
+        self.is_syncing.store(false, Ordering::SeqCst);
+        result
+    }
+
     pub fn fetch_item(&self, item_id: &str) -> Result<SyncReport> {
         let config = SyncConfig::load(self.vault.root())?;
         let transport = self.build_transport(&config)?;
@@ -964,6 +879,7 @@ mod tests {
             || desktop.export_catalog_snapshot(),
             || Ok(desktop.catalog_vv_bytes()),
             |bytes| desktop.import_catalog_bytes(bytes),
+            || Ok(()),
         )?;
         assert!(desktop.get_item(&paper.id)?.unwrap().starred);
         drop(desktop);

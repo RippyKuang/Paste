@@ -357,6 +357,29 @@ impl SyncTransport for GoogleDriveTransport {
         }
     }
 
+    fn trash_attachment(&self, rel_path: &str) -> Result<bool> {
+        anyhow::ensure!(crate::attachments::managed_path(rel_path), "附件路径无效");
+        let (dir, name) = Self::split_parent_name(rel_path)?;
+        let Some(folder_id) = self.resolve_folder(dir, false)? else {
+            return Ok(false);
+        };
+        let Some(file) = self.find_child_in_folder(&folder_id, name, Some(false))? else {
+            return Ok(false);
+        };
+        let resp = self
+            .http
+            .patch(format!(
+                "{DRIVE_API_BASE}/files/{}?fields=id,trashed",
+                file.id
+            ))
+            .bearer_auth(self.access_token()?)
+            .json(&serde_json::json!({ "trashed": true }))
+            .send()
+            .map_err(network_error)?;
+        check_status(resp.status())?;
+        Ok(true)
+    }
+
     fn delete_file(&self, rel_path: &str) -> Result<()> {
         let (dir, name) = Self::split_parent_name(rel_path)?;
         let Some(folder_id) = self.resolve_folder(dir, false)? else {

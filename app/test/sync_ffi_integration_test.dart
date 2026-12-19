@@ -131,6 +131,8 @@ void main() {
         expect(pushA1.catalogOpsPushed, greaterThanOrEqualTo(1));
         expect(pushA1.canvasOpsPushed, greaterThanOrEqualTo(1));
         expect(pushA1.blobsUploaded, greaterThanOrEqualTo(1));
+        expect(pushA1.uploadedBytes, greaterThan(0));
+        expect(pushA1.filesUploaded, greaterThanOrEqualTo(pushA1.blobsUploaded));
         expect(File('${remoteDir.path}/manifest.json').existsSync(), isTrue);
         expect(
           File('${remoteDir.path}/exports/library.bib').existsSync(),
@@ -141,6 +143,13 @@ void main() {
         final pullB1 = await syncB.runSyncBlocking();
         expect(pullB1.pulledAnyChanges, isTrue);
         expect(pullB1.blobsDownloaded, greaterThanOrEqualTo(1));
+        expect(pullB1.downloadedBytes, greaterThan(0));
+        final storage = await syncB.manageStorage();
+        expect(storage.totalFiles, greaterThanOrEqualTo(1));
+        expect(storage.unusedPdfs, 0);
+        final idle = await syncB.runSyncBlocking();
+        expect(idle.exportsWritten, 0);
+        expect(idle.uploadedBytes, 0);
 
         final treeB = await libB.getCollectionTree();
         expect(treeB.length, 2);

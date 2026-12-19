@@ -62,6 +62,9 @@ pub struct SyncConfig {
     pub export_open_mirror: bool,
     #[serde(default)]
     pub blob_cache_policy: BlobCachePolicy,
+    /// Opt in per device. Never remove an attachment on first observation.
+    #[serde(default)]
+    pub auto_cleanup: bool,
     #[serde(default = "default_compaction_threshold")]
     pub compaction_threshold: usize,
 }
@@ -78,6 +81,7 @@ impl Default for SyncConfig {
             auto_sync_interval_sec: default_interval(),
             export_open_mirror: true,
             blob_cache_policy: BlobCachePolicy::Full,
+            auto_cleanup: false,
             compaction_threshold: default_compaction_threshold(),
         }
     }
@@ -193,6 +197,19 @@ pub struct SyncReport {
     pub snapshots_compacted: usize,
     pub blobs_uploaded: usize,
     pub blobs_downloaded: usize,
+    /// Successfully transferred file payloads, excluding Drive listings and HTTP overhead.
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub files_uploaded: usize,
+    #[serde(default)]
+    pub files_downloaded: usize,
+    #[serde(default)]
+    pub attachments_trashed: usize,
+    #[serde(default)]
+    pub cleanup_skipped: bool,
     pub exports_written: usize,
     pub pulled_any_changes: bool,
 }

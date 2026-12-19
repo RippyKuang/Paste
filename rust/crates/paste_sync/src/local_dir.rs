@@ -112,6 +112,28 @@ impl SyncTransport for LocalDirTransport {
         Ok(())
     }
 
+    fn trash_attachment(&self, rel_path: &str) -> Result<bool> {
+        anyhow::ensure!(crate::attachments::managed_path(rel_path), "附件路径无效");
+        let path = self.resolve(rel_path)?;
+        if !path.is_file() || path.is_symlink() {
+            return Ok(false);
+        }
+        let trash = self.root.join(".paste-trash");
+        let parent = path.parent().unwrap();
+        anyhow::ensure!(
+            !trash.is_symlink() && !parent.is_symlink() && !self.root.join("blobs").is_symlink(),
+            "附件目录不能是符号链接"
+        );
+        fs::create_dir_all(&trash)?;
+        let name = format!(
+            "{}-{}",
+            uuid::Uuid::new_v4(),
+            path.file_name().unwrap().to_string_lossy()
+        );
+        fs::rename(&path, trash.join(name))?;
+        Ok(true)
+    }
+
     fn poll_changes_cursor(&self, _prev_cursor: Option<&str>) -> Result<(bool, Option<String>)> {
         // Local directories are fast to scan directly (<1ms)
         Ok((true, None))

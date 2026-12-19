@@ -53,6 +53,14 @@ class SyncRepository {
     return SyncStatusModel.fromJson(raw);
   }
 
+  Future<SyncStorageReport> manageStorage({String? preview}) async {
+    final result = await _ffi.invokeInBackground(
+      preview == null ? 'sync_storage_scan' : 'sync_storage_trash',
+      {'preview': ?preview},
+    );
+    return SyncStorageReport.fromJson(result as Map<String, dynamic>);
+  }
+
   Future<bool> triggerSync() async {
     final raw = _ffi.invoke('sync_trigger') as Map<String, dynamic>;
     return (raw['started'] as bool?) ?? false;

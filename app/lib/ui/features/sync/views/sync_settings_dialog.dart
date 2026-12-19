@@ -20,6 +20,8 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
   late bool _autoSync;
   late int _intervalSec;
   late bool _exportOpenMirror;
+  late bool _autoCleanup;
+  String? _storageProgress;
   late BlobCachePolicy _cachePolicy;
   String? _localDirPath;
 
@@ -43,6 +45,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
     _autoSync = cfg.autoSync;
     _intervalSec = cfg.autoSyncIntervalSec;
     _exportOpenMirror = cfg.exportOpenMirror;
+    _autoCleanup = cfg.autoCleanup;
     _cachePolicy = cfg.blobCachePolicy;
     _localDirPath = cfg.localDirPath;
 
@@ -95,6 +98,7 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
       autoSync: _autoSync,
       autoSyncIntervalSec: _intervalSec,
       exportOpenMirror: _exportOpenMirror,
+      autoCleanup: _autoCleanup,
       blobCachePolicy: _cachePolicy,
     );
   }
@@ -153,6 +157,112 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
         _inlineNotice = 'Google Drive 已授权并启动首次增量同步。';
       }
     });
+  }
+
+  Future<void> _manageStorage() async {
+    final saved = vm.status?.config;
+    final draft = _buildConfig();
+    if (saved == null ||
+        saved.mode != draft.mode ||
+        saved.gdriveRootFolder != draft.gdriveRootFolder ||
+        saved.localDirPath != draft.localDirPath) {
+      setState(() => _inlineNotice = '请先保存同步位置，再扫描云端附件。');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _storageProgress = '正在核对引用…';
+      _inlineNotice = null;
+    });
+    try {
+      final report = await vm.manageStorage();
+      if (!mounted) return;
+      setState(() => _storageProgress = null);
+      final available = report.unusedPdfs + report.unusedImages;
+      final destination = saved.mode == SyncMode.googleDrive
+          ? 'Google Drive 回收站'
+          : '同步目录下的 .paste-trash 文件夹';
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text(
+            '云端附件',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 380),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '共 ${report.totalFiles} 个附件，${_size(report.totalBytes)}',
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    available == 0
+                        ? '没有发现未引用的附件。'
+                        : '未引用的 PDF ${report.unusedPdfs} 份，图片 ${report.unusedImages} 张，共 ${_size(report.unusedBytes)}。',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  if (available > 0) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '确认后将重新检查引用，再把这些附件移入$destination。本机缓存、文献回收站和画布引用的文件都会保留。',
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      '请先更新并同步所有设备。离线设备可能仍有未上传的编辑，旧版也可能重新上传已清理的文件。',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: PasteColors.inkMuted,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(available > 0 ? '取消' : '关闭'),
+            ),
+            if (available > 0)
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text('移入回收站（$available）'),
+              ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      setState(() {
+        _storageProgress = '正在清理…';
+      });
+      final result = await vm.manageStorage(preview: report.preview);
+      if (mounted) {
+        setState(
+          () => _inlineNotice = '已将 ${result.trashed} 个附件移入$destination。',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _inlineNotice = '操作未完成，请重新扫描。$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _storageProgress = null;
+        });
+      }
+    }
+  }
+
+  static String _size(int bytes) {
+    if (bytes < 1000) return '$bytes B';
+    if (bytes < 1000000) return '${(bytes / 1000).toStringAsFixed(1)} KB';
+    return '${(bytes / 1000000).toStringAsFixed(2)} MB';
   }
 
   Future<void> _save({bool andSync = false}) async {
@@ -405,6 +515,50 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
                     ),
                   ],
                 ),
+                if (connected || _mode == SyncMode.localDir) ...[
+                  const Divider(height: 20, color: PasteColors.border),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '自动清理未引用的云端附件',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: _autoCleanup,
+                        onChanged: _busy
+                            ? null
+                            : (value) => setState(() => _autoCleanup = value),
+                      ),
+                    ],
+                  ),
+                  const Text(
+                    '开启后，每天随同步检查一次。连续 30 天未被引用的附件会移入回收站，请先更新并同步所有设备。',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: PasteColors.inkMuted,
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: _busy || vm.isSyncing ? null : _manageStorage,
+                      icon: _storageProgress != null
+                          ? const SizedBox.square(
+                              dimension: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.6,
+                              ),
+                            )
+                          : const Icon(Icons.folder_open_outlined, size: 17),
+                      label: Text(_storageProgress ?? '查看并清理云端附件'),
+                    ),
+                  ),
+                ],
               ],
 
               // Inline Notice
@@ -806,7 +960,10 @@ class _SyncSettingsDialogState extends State<SyncSettingsDialog> {
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '${vm.formatLastSyncSummary()} · 上传 ${rep.totalPushed} 项 / 拉取 ${rep.totalPulled} 项'
+              '${vm.formatLastSyncSummary()}'
+              '${rep.uploadedBytes == null || rep.downloadedBytes == null ? ' · 上传 ${rep.totalPushed} 项 / 拉取 ${rep.totalPulled} 项' : '\n上传 ${rep.filesUploaded} 个文件（${_size(rep.uploadedBytes!)}） · 下载 ${rep.filesDownloaded} 个文件（${_size(rep.downloadedBytes!)}）'}'
+              '${rep.attachmentsTrashed > 0 ? '\n已移入回收站 ${rep.attachmentsTrashed} 个附件' : ''}'
+              '${rep.cleanupSkipped ? '\n自动清理未完成，请重新扫描云端附件' : ''}'
               '${rep.snapshotsCompacted > 0 ? ' · 压缩快照 ${rep.snapshotsCompacted}' : ''}',
               style: const TextStyle(fontSize: 12, color: PasteColors.inkMuted),
             ),

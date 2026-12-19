@@ -41,6 +41,13 @@ impl CatalogCrdt {
         Ok(Self { doc })
     }
 
+    pub fn from_updates(updates: &[Vec<u8>]) -> Result<Self> {
+        let catalog = Self::new();
+        let status = catalog.doc.import_batch(updates)?;
+        anyhow::ensure!(status.pending.is_none(), "云端文库缺少部分更新，请先同步");
+        Ok(catalog)
+    }
+
     pub fn import_bytes(&self, bytes: &[u8]) -> Result<()> {
         if !bytes.is_empty() {
             self.doc

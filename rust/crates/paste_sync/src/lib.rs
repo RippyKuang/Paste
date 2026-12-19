@@ -1,9 +1,11 @@
+mod attachments;
 pub mod config;
 pub mod engine;
 pub mod gdrive;
 mod google_http;
 pub mod local_dir;
 pub mod oauth;
+pub mod storage;
 pub mod transport;
 
 pub use config::{

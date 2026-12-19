@@ -143,6 +143,9 @@ class SyncViewModel extends ChangeNotifier {
     }
   }
 
+  Future<SyncStorageReport> manageStorage({String? preview}) =>
+      _repo.manageStorage(preview: preview);
+
   Future<bool> triggerSync() async {
     try {
       final started = await _repo.triggerSync();
