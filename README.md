@@ -6,7 +6,7 @@
 
 **把论文、手写批注和公式笔记放在同一张画布上。** Paste 是一款本地优先的文献管理与 PDF 阅读工具。你可以在电脑上整理文献，用 Android 平板在论文旁推导公式，再把批注和补充页一起导出成 PDF。无需注册账号即可使用本地文库。
 
-[下载应用和插件](https://github.com/RippyKuang/Paste/releases) · [环境配置](#环境配置) · [编译与运行](#编译与运行) · [浏览器插件](#浏览器插件) · [反馈问题](https://github.com/RippyKuang/Paste/issues)
+[下载应用和插件](https://github.com/RippyKuang/Paste/releases) · [Windows 安装与升级](#windows-安装与升级) · [环境配置](#环境配置) · [编译与运行](#编译与运行) · [浏览器插件](#浏览器插件) · [反馈问题](https://github.com/RippyKuang/Paste/issues)
 
 ## 功能
 
@@ -26,6 +26,7 @@
 **第一次使用**　在文库打开「新建 / 导入条目」，选择「导入本地 PDF 文件…」或「新建独立笔记」。手机上用 `+` 打开菜单。在搜索栏输入 `未读/精读中 SLAM`，可以查找两种状态下匹配 SLAM 的条目。
 
 - 在电脑上用 `Ctrl` 加单击多选文献。阅读时按 `S` 选取正文，`P` 写字，`L` 套索，`E` 擦除，`T` 插入笔记，`V` 平移和选择。`Ctrl+F` 搜索正文，`Ctrl+Z` 撤销，`Ctrl+Shift+Z` 重做。
+- Windows 上按住 `Ctrl` 滚动鼠标滚轮，可围绕指针平滑缩放。支持触控板双指平移和捏合缩放。连续操作时优先显示预览，停下后恢复清晰页面。切换标签页会释放后台阅读器的页面缓存。
 - 在 `V` 或 `S` 模式下，鼠标悬停在引用或链接上查看预览，单击跳转。Android 上用手指长按预览、轻点跳转。文内跳转后可点左下角按钮或按 `Esc` 返回。没有内置链接的 PDF 会尝试根据正文编号或作者和年份匹配文末条目，依赖可提取的文字。
 - 悬停或长按 `Fig. 2`、`Table I`、`Eq. (3)` 等引用可查看原页截图。图表和公式的识别依赖可提取的编号和版面信息，纯扫描页或特殊排版可能无法准确预览。
 - 在右侧条目详情栏中，「相关」列出直接关系，「关系图谱」显示当前文献所在的完整关系网。向左拖动分隔线可加宽详情栏。手机上点条目的 `…` 即可选择对应视图。首次分析会读取本地 PDF，未下载的正文可能缺少引用关系。
@@ -42,12 +43,27 @@
 
 | 文件 | 使用方式 |
 | --- | --- |
+| `Paste-windows-x64.zip` | Windows x64 版本，从 v1.1.0 起提供。完整解压后运行 `Paste\paste_app.exe`。 |
 | `Paste-linux-x64.tar.gz` | 在 Linux x86-64 上解压后执行 `./Paste/paste_app`。请保留同目录下的 `lib/`、`data/` 和 `share/`。 |
 | `Paste-android-arm64*.apk` | 适用于 Android 8.0 及以上的 ARM64 设备。`-test.apk` 使用临时测试签名，跨版本可能无法覆盖安装。切换签名前请先备份文库。 |
 | `paste-connector-chrome.zip`、`paste-connector-firefox.zip` | 按下方[浏览器插件](#浏览器插件)说明载入，并与同一台电脑上的 Paste 配对。 |
 | `SHA256SUMS` | 在下载目录运行 `sha256sum --ignore-missing -c SHA256SUMS`，核对已下载文件。 |
 
-Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。自动发布的应用包包括 Linux x64 和 Android ARM64。[Windows x64](#windows-x64) 可单独构建。拿到 `Paste-windows-x64.zip` 后请完整解压，运行 `Paste\paste_app.exe`，保留同目录下的 DLL 和 `data` 文件夹。
+Linux 发行包在 Ubuntu 24.04 构建，运行需要 GTK 3。
+
+### Windows 安装与升级
+
+1. 打开 [Releases](https://github.com/RippyKuang/Paste/releases)，在同一个版本的 **Assets** 中下载 `Paste-windows-x64.zip` 和 `SHA256SUMS`。GitHub 自动提供的 `Source code` 压缩包只包含源代码。
+2. 在下载目录打开 PowerShell，运行下方命令。核对输出的哈希与清单中对应文件的值，两者一致后再解压。
+3. 将 ZIP **全部解压**到固定目录，运行 `Paste\paste_app.exe`。保留相邻的 DLL 和 `data` 文件夹。需要桌面入口时，右键该 EXE，选择「发送到 → 桌面快捷方式」。原生 Windows 版无需 WSL。
+4. 升级时先退出 Paste，备份 `%APPDATA%\dev.paste\paste_app\paste_vault`。将新版完整解压到新文件夹，确认文库和批注正常后再替换旧程序目录。沿用原路径即可继续使用原快捷方式。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Paste-windows-x64.zip
+Select-String -LiteralPath .\SHA256SUMS -Pattern '  Paste-windows-x64\.zip$'
+```
+
+若启动时提示缺少 `VCRUNTIME140.dll` 或 `MSVCP140.dll`，请安装微软提供的 [Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。开发者可参考 [Windows x64 编译步骤](#windows-x64)。
 
 ## 环境配置
 
@@ -127,7 +143,7 @@ flutter build windows --release --no-pub
 .\build\windows\x64\runner\Release\paste_app.exe
 ```
 
-分发时复制整个 `app\build\windows\x64\runner\Release` 目录。文库保存在当前用户的 `%APPDATA%\dev.paste\paste_app\paste_vault` 中。
+分发时，在仓库根目录用 PowerShell 7 运行 `./scripts/package_windows.ps1`。脚本会检查程序、Rust 动态库、PDF 引擎和资源文件，生成 `dist\Paste-windows-x64.zip`。自动构建和发布步骤见[发布指南](docs/releasing.md)。
 
 ### Android
 
@@ -186,7 +202,7 @@ cargo build --manifest-path rust/Cargo.toml --release --locked -p paste_ffi
 node --test connector/test/*.test.js
 ```
 
-Flutter 集成测试会加载 `libpaste_ffi.so`。如使用自定义构建目录，可以将 `PASTE_FFI_LIB` 设置为动态库的绝对路径。提交 [Issue](https://github.com/RippyKuang/Paste/issues) 时请附系统、版本、复现步骤和脱敏后的日志。提交改动时请一并提供相关测试。
+Flutter 集成测试在 Windows 上加载 `paste_ffi.dll`，在 Linux 上加载 `libpaste_ffi.so`。如使用自定义构建目录，可以将 `PASTE_FFI_LIB` 设置为动态库的绝对路径。提交 [Issue](https://github.com/RippyKuang/Paste/issues) 时请附系统、版本、复现步骤和脱敏后的日志。提交改动时请一并提供相关测试。
 
 ## 许可证与致谢
 

@@ -178,6 +178,13 @@ class SpatialPaperAndInkPainter extends CustomPainter {
 
     // Clip each annotation to its own sheet, including old content and ink
     // caps. A single union of visible pages would leak onto adjacent sheets.
+    bool pageVisible(int index) =>
+        vm.layout.displays(index) &&
+        (isInfinite ||
+            vm.layout.pages[index].sheetWorldRect.toUiRect().overlaps(
+              viewWorld,
+            ));
+
     int? clippedPage;
     void clipToPage(int page) {
       if (isInfinite || clippedPage == page) return;
@@ -203,7 +210,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     }
 
     for (final hl in vm.canvas.highlights) {
-      if (!vm.layout.displays(hl.pageIndex)) continue;
+      if (!pageVisible(hl.pageIndex)) continue;
       clipToPage(hl.pageIndex);
       canvas.drawPath(
         textPath(hl.pageIndex, hl.rects),
@@ -295,7 +302,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     for (final note in vm.canvas.notes) {
       final target = note.anchor.targetRect;
       if (!note.anchor.showConnector || target == null) continue;
-      if (!vm.layout.displays(note.pageIndex)) continue;
+      if (!pageVisible(note.pageIndex)) continue;
       clipToPage(note.anchor.pageIndex);
       final origin = vm.layout.pages[note.anchor.pageIndex].pdfWorldRect;
 
@@ -335,6 +342,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
 
     // 5. Spatial Visual Image Blocks (Rendered directly in world-space Canvas!)
     for (final img in vm.canvas.images) {
+      if (!pageVisible(img.pageIndex)) continue;
       final r = vm.imageWorldRect(img);
       if (r == null) continue;
       final uiRect = r.toUiRect();
@@ -410,7 +418,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
     // 6. Spatial Typst & Markdown Note Blocks (Transparent Background directly on paper!)
     for (final note in vm.canvas.notes) {
       // The live TextField replaces this bitmap in the very same rectangle.
-      if (vm.editingNoteId == note.id) continue;
+      if (vm.editingNoteId == note.id || !pageVisible(note.pageIndex)) continue;
       final r = vm.noteWorldRect(note);
       if (r == null) continue;
       final uiRect = r.toUiRect();
@@ -484,7 +492,7 @@ class SpatialPaperAndInkPainter extends CustomPainter {
 
     // 7. Committed Vector Ink Strokes (can annotate freely over PDF, margins, images & notes!)
     for (final stroke in vm.canvas.strokes) {
-      if (!vm.layout.displays(stroke.pageIndex)) continue;
+      if (!pageVisible(stroke.pageIndex)) continue;
       final origin = vm.layout.pages[stroke.pageIndex].pdfWorldRect;
       final worldBbox = Rect.fromLTWH(
         origin.x + stroke.bbox.x,

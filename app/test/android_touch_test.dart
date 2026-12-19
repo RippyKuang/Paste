@@ -812,6 +812,74 @@ void main() {
   });
 
   testWidgets(
+    'Windows Ctrl+wheel interpolates around cursor, respects inverse and cancels on jump',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1280, 760), pages: 1000);
+      final box = viewport(tester);
+      final local = box.center - box.topLeft;
+      final anchor = vm.screenToWorld(local);
+      final start = vm.zoom;
+      final initialPan = vm.pan;
+      Future<void> wheel(double dy) => tester.sendEventToBinding(
+        PointerScrollEvent(position: box.center, scrollDelta: Offset(0, dy)),
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await wheel(-100);
+      await tester.pump();
+      expect(vm.zoom, inExclusiveRange(start, start * 1.12));
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(vm.zoom, closeTo(start * 1.12, .00001));
+      expect((vm.screenToWorld(local) - anchor).distance, lessThan(.001));
+      await wheel(100);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(vm.zoom, closeTo(start, .00001));
+      expect((vm.pan - initialPan).distance, lessThan(.001));
+      await wheel(-100);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      vm.jumpToPage(800, box.size);
+      final stop = vm.pan;
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(vm.pan, stop);
+      expect(vm.currentVisiblePage(box.size), 800);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 200));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'Windows trackpad combines two-finger deltas with cumulative pinch scale',
+    (tester) async {
+      final vm = await openCanvas(tester, const Size(1280, 760));
+      final box = viewport(tester);
+      final local = box.center - box.topLeft;
+      final anchor = vm.screenToWorld(local);
+      final start = vm.zoom;
+      final initialPan = vm.pan;
+      final pad = await tester.createGesture(
+        kind: ui.PointerDeviceKind.trackpad,
+      );
+      await pad.panZoomStart(box.center);
+      const first = Offset(5, -40);
+      const end = Offset(12, -64);
+      await pad.panZoomUpdate(box.center, pan: first);
+      await tester.pump();
+      expect(vm.pan, initialPan + first);
+      await pad.panZoomUpdate(box.center, pan: first, scale: 1.05);
+      await tester.pump();
+      await pad.panZoomUpdate(box.center, pan: end, scale: 1.2);
+      await pad.panZoomEnd();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(vm.zoom, closeTo(start * 1.2, .00001));
+      expect((vm.screenToWorld(local + end) - anchor).distance, lessThan(.001));
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
     'Wheel velocity stays smooth across missed frames and overlapping notches',
     (tester) async {
       final vm = await openCanvas(tester, const Size(1280, 760));
