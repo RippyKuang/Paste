@@ -124,6 +124,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   drawerContent: _buildLeftPane(),
                   onOpenCanvas: widget.onOpenCanvas,
                   onToggleSelection: _toggleIfModified,
+                  onContextMenu: _onItemSecondaryTap,
                   selectionToolbar: vm.touchSelecting
                       ? _selectionToolbar()
                       : null,
@@ -561,7 +562,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
             icon: const Icon(Icons.more_horiz_rounded),
             onSelected: (choice) {
               final ids = selected.map((i) => i.id);
-              if (choice == 'collections') {
+              if (choice == 'show_pdf_in_folder') {
+                vm.showPdfInFolder(selected.single);
+              } else if (choice == 'collections') {
                 _showAssignCollectionsDialog(selected);
               } else if (choice == 'star') {
                 vm.setItemsStarred(ids, !starred);
@@ -570,6 +573,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
               }
             },
             itemBuilder: (_) => [
+              if (selected.singleOrNull?.hasPdfAttachment == true)
+                const PopupMenuItem(
+                  value: 'show_pdf_in_folder',
+                  child: Text('打开文件目录'),
+                ),
               const PopupMenuItem(value: 'collections', child: Text('归入分类…')),
               PopupMenuItem(
                 value: 'star',
@@ -1070,11 +1078,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
             item.deleted && Theme.of(context).platform == TargetPlatform.android
             ? () => vm.beginTouchSelection(item.id)
             : null,
-        onSecondaryTapUp: (details) {
-          _listFocus.requestFocus();
-          if (!vm.isItemSelected(item.id)) vm.selectItem(item.id);
-          _showItemContextMenu(details.globalPosition, vm.selectedItems);
-        },
+        onSecondaryTapUp: (details) =>
+            _onItemSecondaryTap(item, details.globalPosition),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1514,6 +1519,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (action == 'delete') await vm.deleteTag(tag.id);
   }
 
+  void _onItemSecondaryTap(LiteratureItem item, Offset position) {
+    _listFocus.requestFocus();
+    if (!vm.isItemSelected(item.id)) vm.selectItem(item.id);
+    _showItemContextMenu(position, vm.selectedItems);
+  }
+
   Future<void> _showItemContextMenu(
     Offset pos,
     List<LiteratureItem> items,
@@ -1549,6 +1560,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
             height: 34,
             child: Text('在标签页中打开', style: TextStyle(fontSize: 13.5)),
           ),
+          if (items.single.hasPdfAttachment)
+            const PopupMenuItem(
+              value: 'show_pdf_in_folder',
+              height: 34,
+              child: Text('打开文件目录', style: TextStyle(fontSize: 13.5)),
+            ),
           const PopupMenuItem(
             value: 'inspect',
             height: 34,
@@ -1620,6 +1637,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (action == null || !mounted) return;
     if (action == 'open') {
       widget.onOpenCanvas(items.single);
+    } else if (action == 'show_pdf_in_folder') {
+      await vm.showPdfInFolder(items.single);
     } else if (action == 'inspect') {
       vm.toggleInspector(true);
     } else if (action == 'attach_pdf') {

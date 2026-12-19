@@ -1285,6 +1285,13 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
           return;
         }
       }
+      if (vm.linkOriginPage != null &&
+          vm.fingerAction != FingerAction.useTool) {
+        // A tap dismisses the jump. A drag still uses the configured finger
+        // action, including erasing from the original contact point.
+        _dragKind = _ActiveDragKind.tapText;
+        return;
+      }
       switch (vm.fingerAction) {
         case FingerAction.pan:
           _dragKind = _ActiveDragKind.panCanvas;
@@ -1373,7 +1380,15 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       vm.clearLassoSelection();
       vm.selectImage(null);
       vm.clearTextSelection();
-      _dragKind = _ActiveDragKind.panCanvas;
+      // Use the existing click/drag threshold while a jump is marked. Keep
+      // the return button during a pan, even when it starts on the reference.
+      _dragKind =
+          vm.linkOriginPage != null &&
+              (touch ||
+                  event.kind == PointerDeviceKind.mouse &&
+                      event.buttons == kPrimaryMouseButton)
+          ? _ActiveDragKind.tapText
+          : _ActiveDragKind.panCanvas;
       setState(() {});
       return;
     }
@@ -1552,6 +1567,14 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     }
     final prevTap = _lastTextTap;
     _lastTextTap = null;
+    if (!cancel &&
+        (event.kind == PointerDeviceKind.mouse ||
+            event.kind == PointerDeviceKind.touch) &&
+        _dragKind == _ActiveDragKind.tapText &&
+        _pressedLink == null &&
+        _dragEntityId == null) {
+      vm.closeLink(_viewportSize);
+    }
     if (_pressedLink case final link?) {
       final touch = event.kind == PointerDeviceKind.touch;
       if (!cancel && _pdfLinkAt(event.localPosition, touch: touch) == link) {

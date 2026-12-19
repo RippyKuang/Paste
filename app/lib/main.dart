@@ -97,6 +97,10 @@ class _PasteAppState extends State<PasteApp> {
     _libraryVm = LibraryViewModel(
       repository: _libraryRepo,
       onCatalogReloaded: _reconcileOpenTabs,
+      onDemandFetchItem: (item) async {
+        if (!_syncVm.isConfigured) return null;
+        return _fetchItemOnDemand(item);
+      },
     )..initialize();
     _syncVm = SyncViewModel(repository: _syncRepo)
       ..onRemoteChangesPulled = _handleRemoteChangesPulled

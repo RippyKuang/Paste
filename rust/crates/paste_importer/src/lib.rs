@@ -17,7 +17,7 @@ use paste_store::PasteVault;
 use std::path::Path;
 
 /// Import a local PDF file into the vault:
-/// 1. Stores immutable bytes into content-addressed `blobs/pdf/<sha256>.pdf`.
+/// 1. Stores immutable bytes in the content-addressed PDF attachment directory.
 /// 2. Extracts embedded PDF metadata, page dimensions, and first-page DOI / arXiv IDs.
 /// 3. Optionally enriches metadata from Crossref / arXiv when `fetch_online` is true.
 /// 4. Inserts the literature item into the CRDT catalog + FTS5 index (optionally assigning collections).

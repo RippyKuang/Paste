@@ -170,6 +170,15 @@ class AndroidPlatformService {
     return const AndroidDeviceProfile(isAndroid: true);
   }
 
+  Future<bool> showPdfFolder(String path, String title) async {
+    if (!Platform.isAndroid) return false;
+    return await _channel.invokeMethod<bool>('showPdfFolder', {
+          'path': path,
+          'title': title,
+        }) ??
+        false;
+  }
+
   Future<bool> openUrl(String url) async {
     if (!Platform.isAndroid) return false;
     try {

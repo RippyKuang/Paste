@@ -19,6 +19,8 @@ import 'package:paste_app/ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'package:paste_app/ui/features/library/view_models/library_view_model.dart';
 import 'package:paste_app/ui/features/library/views/library_screen.dart';
 
+import 'text_pdf.dart';
+
 void main() {
   late Directory dir;
   late PasteFfiService ffi;
@@ -803,6 +805,111 @@ void main() {
   Iterable<String> selection() =>
       library.selectedItems.map((item) => item.title);
 
+  for (final platform in [
+    TargetPlatform.linux,
+    TargetPlatform.windows,
+    TargetPlatform.android,
+  ]) {
+    for (final width in [390.0, 1280.0]) {
+      testWidgets('Reveal one stored PDF on $platform at width $width', (
+        tester,
+      ) async {
+        final source = textPdf(dir, 'Test 论文', [
+          ['Test'],
+        ]);
+        final paper = (await tester.runAsync(
+          () => repo.importPdf(source.path, fetchOnline: false),
+        ))!;
+        final path = repo.resolvePdfPath(paper.pdfSha256)!;
+        final folder = File(path).parent;
+        expect(
+          folder.uri.pathSegments.where((s) => s.isNotEmpty).last,
+          paper.pdfSha256,
+        );
+        expect(folder.listSync().map((f) => f.path), [path]);
+        source.deleteSync();
+        final shown = <(String, String)>[];
+        library.dispose();
+        library = LibraryViewModel(
+          repository: repo,
+          onDemandFetchItem: (_) => fail('Local PDFs must work offline'),
+          revealFile: (file, title) async {
+            shown.add((file, title));
+            return true;
+          },
+        );
+        await showLibrary(tester, Size(width, 800));
+        final row = find.text(paper.title).first;
+        if (platform == TargetPlatform.android) {
+          await tester.longPress(row);
+          await tester.pumpAndSettle();
+          await tap(tester, find.byTooltip('批量操作'));
+        } else {
+          await tester.tap(
+            row,
+            kind: ui.PointerDeviceKind.mouse,
+            buttons: kSecondaryMouseButton,
+          );
+          await tester.pumpAndSettle();
+        }
+        final reveal = find.text('打开文件目录');
+        final menuItem = find.ancestor(
+          of: reveal,
+          matching: find.byType(PopupMenuItem<String>),
+        );
+        expect(menuItem, findsOneWidget);
+        expect(
+          find.descendant(of: menuItem, matching: find.byType(Icon)),
+          findsNothing,
+        );
+        await tap(tester, reveal);
+        expect(shown, [(path, paper.title)]);
+        expect(opened, isNull);
+        expect(selection(), [paper.title]);
+        await tester.pumpWidget(const SizedBox());
+      }, variant: TargetPlatformVariant.only(platform));
+    }
+  }
+
+  test('Reveal only fetches missing PDFs and reports errors', () async {
+    final paper = LiteratureItem(
+      id: 'cloud',
+      title: 'Cloud',
+      pdfSha256: 'a' * 64,
+    );
+    final fetched = <String>[];
+    final shown = <String>[];
+    String? downloadPath;
+    library.dispose();
+    library = LibraryViewModel(
+      repository: repo,
+      onDemandFetchItem: (item) async {
+        fetched.add(item.id);
+        return downloadPath;
+      },
+      revealFile: (file, _) async {
+        shown.add(file);
+        return false;
+      },
+    );
+    await library.showPdfInFolder(
+      const LiteratureItem(id: 'no', title: 'No PDF'),
+    );
+    await library.showPdfInFolder(paper.copyWith(itemType: ItemType.note));
+    await library.showPdfInFolder(paper.copyWith(deleted: true));
+    expect(fetched, isEmpty);
+    await library.showPdfInFolder(paper);
+    expect(library.statusMessage, contains('本机没有'));
+    expect(shown, isEmpty);
+    downloadPath = textPdf(dir, 'Fetched', [
+      ['Cloud'],
+    ]).path;
+    await library.showPdfInFolder(paper);
+    expect(fetched, ['cloud', 'cloud']);
+    expect(shown, [downloadPath]);
+    expect(library.statusMessage, contains('文件管理器'));
+  });
+
   testWidgets(
     'Ctrl-click toggles immediately without opening papers, plain clicks select and double-click opens',
     (tester) async {
@@ -856,6 +963,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('查看/编辑条目详情'), findsNothing);
+      expect(find.text('打开文件目录'), findsNothing);
       await tap(tester, find.text('添加星标'));
       expect(
         library.allItems.where((i) => i.starred).map((i) => i.title),

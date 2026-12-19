@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../../../../data/repositories/library_repository.dart';
+import '../../../../data/services/file_manager.dart';
 import '../../../../domain/models/library_models.dart';
 import '../../../../domain/models/library_search.dart';
 import 'library_citations.dart';
@@ -26,12 +27,16 @@ class LibraryViewModel extends ChangeNotifier {
   LibraryViewModel({
     required LibraryRepository repository,
     this.onCatalogReloaded,
+    this.onDemandFetchItem,
+    this.revealFile = revealFileInFolder,
   }) : _repo = repository,
        citations = LibraryCitations(repository);
 
   final LibraryRepository _repo;
   final LibraryCitations citations;
   final ValueChanged<List<LiteratureItem>>? onCatalogReloaded;
+  final Future<String?> Function(LiteratureItem item)? onDemandFetchItem;
+  final Future<bool> Function(String path, String title) revealFile;
 
   List<CollectionTreeNode> _collectionTree = const [];
   List<CollectionTreeNode> get collectionTree => _collectionTree;
@@ -969,6 +974,28 @@ class LibraryViewModel extends ChangeNotifier {
 
   String? resolvePdfPath(LiteratureItem item) =>
       _repo.resolvePdfPath(item.pdfSha256);
+
+  Future<void> showPdfInFolder(LiteratureItem item) async {
+    if (item.deleted || !item.hasPdfAttachment) return;
+    String? path;
+    try {
+      path = resolvePdfPath(item) ?? await onDemandFetchItem?.call(item);
+    } catch (_) {
+      if (!_disposed) _flash('无法获取 PDF，请检查网络和同步设置');
+      return;
+    }
+    if (_disposed) return;
+    if (path == null) {
+      _flash('本机没有这篇论文的 PDF，请检查同步设置');
+      return;
+    }
+    try {
+      if (await revealFile(path, item.title)) return;
+    } catch (_) {
+      // The system may have no file manager capable of opening this folder.
+    }
+    if (!_disposed) _flash('无法打开文件目录，请检查系统文件管理器');
+  }
 
   List<CollectionModel> flattenCollections() {
     final out = <CollectionModel>[];

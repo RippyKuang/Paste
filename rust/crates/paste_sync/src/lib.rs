@@ -110,7 +110,23 @@ mod tests {
         assert_eq!(r_desk1.catalog_ops_pushed, 1);
         assert_eq!(r_desk1.canvas_ops_pushed, 1);
         assert_eq!(r_desk1.blobs_uploaded, 2); // 1 PDF + 1 PNG
+        let name = format!("{pdf_sha}.pdf");
+        assert!(remote_dir.join("blobs/pdf").join(&name).is_file());
         assert!(remote_dir.join("exports").join("library.bib").is_file());
+
+        // Simulate upgrading a device that had already synced a flat vault.
+        let local = desktop.root().join("blobs/pdf");
+        let file = desktop.blobs().pdf_path(&pdf_sha);
+        drop(desktop);
+        std::fs::rename(&file, local.join(&name)).unwrap();
+        let desktop = PasteVault::open(dir.path().join("vault_desktop")).unwrap();
+        assert_eq!(
+            desktop.blobs().pdf_path(&pdf_sha),
+            local.join(&pdf_sha).join(&name)
+        );
+        assert_eq!(desktop.get_canvas(&paper.id).unwrap().notes.len(), 1);
+        let migrated = run_sync_cycle(&desktop, &transport, &cfg).unwrap();
+        assert_eq!((migrated.blobs_uploaded, migrated.blobs_downloaded), (0, 0));
 
         // Device B (Android Tablet) bootstraps from empty vault
         let tablet = PasteVault::open(dir.path().join("vault_tablet")).unwrap();
@@ -335,6 +351,10 @@ mod tests {
         assert_eq!(r_fetch.blobs_downloaded, 2);
         assert!(phone.blobs().has_pdf(&pdf_sha));
         assert!(phone.blobs().has_pdf(added));
+        assert_ne!(
+            phone.blobs().pdf_path(&pdf_sha).parent(),
+            phone.blobs().pdf_path(added).parent(),
+        );
         assert_eq!(phone.get_canvas(&item.id).unwrap().pages, state.pages);
         let tablet = PasteVault::open(dir.path().join("tablet")).unwrap();
         let tablet_cfg = SyncConfig {

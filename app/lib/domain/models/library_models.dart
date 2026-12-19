@@ -124,6 +124,8 @@ class LiteratureItem {
   final List<String> tagIds;
 
   bool get isStandaloneNote => itemType == ItemType.note;
+  bool get hasPdfAttachment =>
+      !isStandaloneNote && pdfSha256?.isNotEmpty == true;
 
   String get authorsDisplay {
     if (authors.isEmpty) return 'Unknown Author';

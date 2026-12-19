@@ -43,6 +43,11 @@ class MainActivity : FlutterActivity() {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "openUrl" -> handleOpenUrl(call, result)
+                "showPdfFolder" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    val title = call.argument<String>("title").orEmpty()
+                    result.success(PdfFolderProvider.show(this, File(path), title))
+                }
                 "captureCameraPhoto" -> handleCaptureCameraPhoto(result)
                 "configureStylusOverlay" -> handleConfigureStylusOverlay(call, result)
                 "getDeviceProfile" -> result.success(buildDeviceProfile())

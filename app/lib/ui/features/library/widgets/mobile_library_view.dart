@@ -19,6 +19,7 @@ class MobileLibraryView extends StatelessWidget {
     required this.drawerContent,
     required this.onOpenCanvas,
     required this.onToggleSelection,
+    required this.onContextMenu,
     this.selectionToolbar,
     required this.onImportPdf,
     required this.onAddByIdentifier,
@@ -38,6 +39,7 @@ class MobileLibraryView extends StatelessWidget {
   final Widget drawerContent;
   final void Function(LiteratureItem item, {int? initialPage}) onOpenCanvas;
   final bool Function(LiteratureItem item) onToggleSelection;
+  final void Function(LiteratureItem item, Offset position) onContextMenu;
   final Widget? selectionToolbar;
   final VoidCallback onImportPdf;
   final VoidCallback onAddByIdentifier;
@@ -353,6 +355,8 @@ class MobileLibraryView extends StatelessWidget {
           }
         },
         onLongPress: () => vm.beginTouchSelection(item.id),
+        onSecondaryTapUp: (details) =>
+            onContextMenu(item, details.globalPosition),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(12, 11, 6, 11),
           child: Row(
@@ -794,6 +798,14 @@ class MobileLibraryView extends StatelessWidget {
                               size: 17,
                             ),
                             label: const Text('关联 PDF'),
+                          ),
+                        if (!isTrash && current.hasPdfAttachment)
+                          OutlinedButton(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              vm.showPdfInFolder(current);
+                            },
+                            child: const Text('打开文件目录'),
                           ),
                         if (!isTrash &&
                             !current.isStandaloneNote &&

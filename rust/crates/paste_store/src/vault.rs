@@ -711,24 +711,23 @@ impl PasteVault {
 
     /// List immutable local blob files as `(kind, filename, full_path)` tuples.
     pub fn list_local_blobs(&self) -> Result<Vec<(String, String, PathBuf)>> {
-        let mut out = Vec::new();
-        for kind in ["pdf", "img"] {
-            let dir = self.root.join("blobs").join(kind);
-            if !dir.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    out.push((kind.to_string(), name.to_string(), path));
-                }
+        let mut out: Vec<_> = self
+            .blobs
+            .local_pdfs()?
+            .into_iter()
+            .map(|(name, path)| ("pdf".to_owned(), name, path))
+            .collect();
+        let images = self.root.join("blobs").join("img");
+        if !images.is_dir() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(images)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+            {
+                out.push(("img".to_owned(), name.to_owned(), entry.path()));
             }
         }
         Ok(out)

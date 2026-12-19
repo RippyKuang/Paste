@@ -321,6 +321,29 @@ void main() {
         expect(vm.reference, isNull);
         expect((vm.pan - before).distance, lessThan(.001));
         expect(vm.zoom, zoom);
+        // A second click/tap on the target dismisses just the temporary
+        // marker, even with Android's default finger eraser enabled.
+        await gesture.down(point);
+        await gesture.up();
+        await pumpReader();
+        final target = vm.layout.pages.last.pdfWorldRect;
+        final line = vm.reference!.lines.first.toUiRect().center;
+        final marker =
+            tester.getTopLeft(paper) +
+            vm.worldToScreen(target.x + line.dx, target.y + line.dy);
+        expect(tester.getRect(paper).contains(marker), isTrue);
+        final atTarget = vm.pan;
+        await gesture.down(marker);
+        await gesture.up();
+        await pumpReader();
+        expect(vm.reference, isNull);
+        expect(find.text('返回第 1 页'), findsNothing);
+        expect(vm.currentVisiblePage(viewport), 2);
+        expect(vm.pan, atTarget);
+        expect(vm.zoom, zoom);
+        expect(vm.canUndo, isFalse);
+        vm.panBy(before - vm.pan, viewport);
+        await pumpReader();
         Offset at(double y) =>
             tester.getTopLeft(paper) + vm.worldToScreen(pdf.x + 90, pdf.y + y);
         if (mobile) {
@@ -370,6 +393,25 @@ void main() {
           vm.setTool(CanvasTool.panSelect);
           await tester.pumpAndSettle();
         }
+        await gesture.down(point);
+        await gesture.up();
+        await pumpReader();
+        expect(vm.reference?.number, 2);
+        final blank = tester.getCenter(paper);
+        await gesture.down(blank);
+        await gesture.moveBy(const Offset(0, 55));
+        await gesture.up();
+        await pumpReader();
+        expect(vm.reference?.number, 2);
+        expect(vm.pan, isNot(atTarget));
+        if (!mobile) vm.setTool(CanvasTool.textSelect);
+        await gesture.down(blank);
+        await gesture.up();
+        await pumpReader();
+        expect(vm.reference, isNull);
+        vm.panBy(before - vm.pan, viewport);
+        vm.setTool(CanvasTool.panSelect);
+        await pumpReader();
         await gesture.down(point);
         await gesture.moveBy(const Offset(0, -55));
         await gesture.up();
