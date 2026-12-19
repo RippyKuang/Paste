@@ -529,6 +529,9 @@ class CanvasViewModel extends ChangeNotifier {
   final Map<String, TypstRenderResult> _noteRenders = {};
   final Map<String, ui.Image> _lastValidNoteImages = {};
   final Map<String, int> _noteRenderSeq = {};
+  // Reuse the current bitmap only when every typesetting input matches.
+  final _renderedInputs =
+      <String, (NoteFormat, String, String, double, double)>{};
   int _nextRenderSeq = 0;
   TypstRenderResult? renderResultForNote(String noteId) => _noteRenders[noteId];
   ui.Image? displayImageForNote(String noteId) =>
@@ -576,6 +579,7 @@ class CanvasViewModel extends ChangeNotifier {
   Timer? _noteDebounce;
   String? _pendingTextId;
   Timer? _lodDebounce;
+  bool _pendingNoteRefresh = false;
   bool _disposed = false;
 
   Future<void> initialize(Size viewportSize, double devicePixelRatio) async {
@@ -677,6 +681,7 @@ class CanvasViewModel extends ChangeNotifier {
 
   void _clearNoteCache(String id) {
     _noteRenderSeq.remove(id);
+    _renderedInputs.remove(id);
     final image = _noteRenders.remove(id)?.image;
     final valid = _lastValidNoteImages.remove(id);
     image?.dispose();
@@ -1030,8 +1035,8 @@ class CanvasViewModel extends ChangeNotifier {
     }
     notifyListeners();
 
-    ensureVisiblePagesRendered(viewportSize);
-    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+    ensureVisiblePagesRendered(viewportSize, moving: true);
+    _scheduleHighResLod(viewportSize, afterPan: true, rerenderNotes: true);
   }
 
   void _scheduleHighResLod(
@@ -1041,13 +1046,16 @@ class CanvasViewModel extends ChangeNotifier {
   }) {
     _tileRequest?.cancel();
     _lodDebounce?.cancel();
+    // A pan in the same gesture must not discard a pending note refresh.
+    _pendingNoteRefresh |= rerenderNotes;
     _lodDebounce = Timer(const Duration(milliseconds: 130), () {
       if (_disposed) return;
       if (afterPan) ensureVisiblePagesRendered(_lastViewportSize);
       if (_zoom > 1.15) {
         _renderHighResViewportTile(viewportSize);
       }
-      if (rerenderNotes) {
+      if (_pendingNoteRefresh) {
+        _pendingNoteRefresh = false;
         renderAllNotes();
       }
     });
@@ -1132,8 +1140,8 @@ class CanvasViewModel extends ChangeNotifier {
       _highResTile = null;
     }
     notifyListeners();
-    ensureVisiblePagesRendered(viewportSize);
-    _scheduleHighResLod(viewportSize, rerenderNotes: true);
+    ensureVisiblePagesRendered(viewportSize, moving: true);
+    _scheduleHighResLod(viewportSize, afterPan: true, rerenderNotes: true);
   }
 
   void setFocusMode(bool enabled, Size viewportSize) {
@@ -1380,7 +1388,7 @@ class CanvasViewModel extends ChangeNotifier {
     // Find the PDF page occupying the largest visible area in the viewport
     PageLayout? bestPage;
     var bestArea = 0.0;
-    for (final p in _layout.pages) {
+    for (final p in _layout.pagesBetween(viewRect.top, viewRect.bottom)) {
       if (!p.hasPdf) continue;
       final inter = p.pdfWorldRect.toUiRect().intersect(viewRect);
       if (inter.isEmpty) continue;
@@ -3402,9 +3410,18 @@ class CanvasViewModel extends ChangeNotifier {
     NoteBlockModel note, {
     bool fitAfterEdit = false,
   }) async {
+    final dpi = (_zoom * _effectiveDpr * 1.2).clamp(2.6, 5.5);
+    final inputs = (
+      note.format,
+      note.content,
+      _canvas.preamble,
+      note.anchor.widthPt,
+      dpi,
+    );
+    if (!fitAfterEdit && _renderedInputs[note.id] == inputs) return;
+    _renderedInputs.remove(note.id);
     final seq = ++_nextRenderSeq;
     _noteRenderSeq[note.id] = seq;
-    final dpi = (_zoom * _effectiveDpr * 1.2).clamp(2.6, 5.5);
     try {
       final res = await _repo.renderNoteBlock(
         format: note.format,
@@ -3420,6 +3437,7 @@ class CanvasViewModel extends ChangeNotifier {
           live == null ||
           live.content != note.content ||
           live.format != note.format ||
+          _canvas.preamble != inputs.$3 ||
           live.anchor.widthPt != note.anchor.widthPt) {
         res.image?.dispose();
         return;
@@ -3427,6 +3445,7 @@ class CanvasViewModel extends ChangeNotifier {
       final prev = _noteRenders[note.id];
       _noteRenders[note.id] = res;
       if (res.ok && res.image != null) {
+        _renderedInputs[note.id] = inputs;
         final prevValid = _lastValidNoteImages[note.id];
         _lastValidNoteImages[note.id] = res.image!;
         if (prevValid != null && prevValid != res.image) {

@@ -48,7 +48,8 @@ enum _ActiveDragKind {
 /// Each notch adds its own smooth step. A new notch never restarts the
 /// previous one, so their velocities add up during continuous scrolling.
 class _WheelAxis {
-  static const _durationUs = 180000;
+  _WheelAxis([this._durationUs = 180000]);
+  final int _durationUs;
   final _steps = <({int start, double distance})>[];
   double _direct = 0;
 
@@ -75,7 +76,7 @@ class _WheelAxis {
     _steps.add((start: now, distance: distance));
   }
 
-  static double _progress(int age) {
+  double _progress(int age) {
     if (age >= _durationUs) return 1;
     final t = age / _durationUs;
     return t * t * (3 - 2 * t);
@@ -122,6 +123,11 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   late final Ticker _wheelTicker;
   final _wheelX = _WheelAxis();
   final _wheelY = _WheelAxis();
+  final _zoomSteps = _WheelAxis(110000);
+  Offset _zoomFocus = Offset.zero;
+  int? _trackpad;
+  double _trackpadScale = 1;
+  Offset _trackpadFocus = Offset.zero;
   late int _wheelFrameUs;
   int _previousWheelUs = 0;
   Offset _wheelPan = Offset.zero;
@@ -733,6 +739,11 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
               child: Listener(
                 behavior: HitTestBehavior.opaque,
                 onPointerSignal: _handlePointerSignal,
+                onPointerPanZoomStart: _startTrackpad,
+                onPointerPanZoomUpdate: _updateTrackpad,
+                onPointerPanZoomEnd: (e) {
+                  if (_trackpad == e.pointer) _trackpad = null;
+                },
                 onPointerDown: _handlePointerDown,
                 onPointerMove: _handlePointerMove,
                 onPointerUp: _handlePointerUp,
@@ -1058,22 +1069,71 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     }
   }
 
+  void _startTrackpad(PointerPanZoomStartEvent e) {
+    if (_dragPointer != null ||
+        _stylusPointer != null ||
+        !widget.isActiveTab ||
+        _modalOpenCount > 0) {
+      return;
+    }
+    _stopWheel();
+    _clearPreview();
+    _trackpad = e.pointer;
+    _trackpadScale = 1;
+    _trackpadFocus = e.localPosition;
+  }
+
+  void _updateTrackpad(PointerPanZoomUpdateEvent e) {
+    if (_trackpad != e.pointer ||
+        !widget.isActiveTab ||
+        _modalOpenCount > 0 ||
+        !e.scale.isFinite ||
+        e.scale <= 0) {
+      return;
+    }
+    // Scale is cumulative from gesture start. Pan is already accelerated
+    // by the OS and must not run through the mouse-wheel animation.
+    final delta = e.localPanDelta;
+    final factor = e.scale / _trackpadScale;
+    if (factor == 1) {
+      vm.panBy(delta, _viewportSize);
+    } else {
+      vm.zoomAndPanAt(_trackpadFocus, factor, delta, _viewportSize);
+    }
+    _trackpadFocus += delta;
+    _trackpadScale = e.scale;
+  }
+
   void _handlePointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent || event.scrollDelta == Offset.zero) {
       return;
     }
     _clearPreview();
+    _trackpad = null;
     final ctrl =
         HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
     if (ctrl) {
-      _stopWheel();
-      if (event.scrollDelta.dy != 0) {
-        final factor = event.scrollDelta.dy < 0 ? 1.12 : 0.89;
-        vm.zoomAt(event.localPosition, factor, _viewportSize);
+      final dy = event.scrollDelta.dy;
+      if (dy == 0) return;
+      if (defaultTargetPlatform != TargetPlatform.windows ||
+          MediaQuery.disableAnimationsOf(context)) {
+        _stopWheel();
+        vm.zoomAt(event.localPosition, dy < 0 ? 1.12 : 0.89, _viewportSize);
+        return;
       }
+      if (!_wheelX.isIdle || !_wheelY.isIdle) _stopWheel();
+      _startWheel();
+      _zoomFocus = event.localPosition;
+      // Add logarithmic steps so opposite notches are exact inverses.
+      _zoomSteps.add(
+        (-dy / 100).clamp(-1.0, 1.0) * math.log(1.12),
+        _previousWheelUs,
+        animate: true,
+      );
       return;
     }
+    if (!_zoomSteps.isIdle) _stopWheel();
 
     // Merge a burst into one camera update per display frame. Precision
     // scrolling already has its own acceleration and inertia.
@@ -1090,6 +1150,12 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     };
     final delta = wheel ? raw * gain : raw;
     final animate = wheel && !MediaQuery.disableAnimationsOf(context);
+    _startWheel();
+    _wheelX.add(delta.dx, _previousWheelUs, animate: animate);
+    _wheelY.add(delta.dy, _previousWheelUs, animate: animate);
+  }
+
+  void _startWheel() {
     if (_wheelTicker.isActive && _cameraChanged) _stopWheel();
     if (!_wheelTicker.isActive) {
       _wheelPan = vm.pan;
@@ -1100,8 +1166,6 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       _previousWheelUs = -_wheelFrameUs;
       _wheelTicker.start();
     }
-    _wheelX.add(delta.dx, _previousWheelUs, animate: animate);
-    _wheelY.add(delta.dy, _previousWheelUs, animate: animate);
   }
 
   bool get _cameraChanged => vm.pan != _wheelPan || vm.zoom != _wheelZoom;
@@ -1122,16 +1186,23 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       _wheelX.advance(_previousWheelUs, now),
       _wheelY.advance(_previousWheelUs, now),
     );
+    final zoomStep = _zoomSteps.advance(_previousWheelUs, now);
     _previousWheelUs = now;
-    if (_wheelX.isIdle && _wheelY.isIdle) _wheelTicker.stop();
+    if (_wheelX.isIdle && _wheelY.isIdle && _zoomSteps.isIdle) {
+      _wheelTicker.stop();
+    }
     if (delta != Offset.zero) vm.panBy(delta, _viewportSize);
+    if (zoomStep != 0) vm.zoomAt(_zoomFocus, math.exp(zoomStep), _viewportSize);
     _wheelPan = vm.pan;
+    _wheelZoom = vm.zoom;
   }
 
   void _stopWheel() {
     _wheelTicker.stop();
     _wheelX.clear();
     _wheelY.clear();
+    _zoomSteps.clear();
+    _trackpad = null;
   }
 
   void _editOrInsertNote(Offset position) {
