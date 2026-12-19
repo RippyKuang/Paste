@@ -199,12 +199,16 @@ class _GraphViewportState extends State<GraphViewport> {
     super.didUpdateWidget(oldWidget);
     if (identical(oldWidget.graph, widget.graph)) return;
     final layout = widget.graph.layout();
-    // Analysis batches can change the node order during a selection.
-    if (_selected case final index?) {
+    // Citation batches can reorder the nodes while a finger is still down.
+    int? remap(int? index) {
+      if (index == null) return null;
       final id = oldWidget.graph.nodes[index].id;
       final next = widget.graph.nodes.indexWhere((item) => item.id == id);
-      _selected = next < 0 ? null : next;
+      return next < 0 ? null : next;
     }
+
+    _selected = remap(_selected);
+    _drag = remap(_drag);
     if (_changed) {
       // The citation scan reports batches. Preserve any manual layout and
       // don't move the camera while someone is exploring the graph.
@@ -217,7 +221,7 @@ class _GraphViewportState extends State<GraphViewport> {
       }
     }
     _points = layout;
-    _hover = _drag = null;
+    _hover = null;
     if (!_changed) _fit();
   }
 
@@ -325,12 +329,40 @@ class _GraphViewportState extends State<GraphViewport> {
                   onPointerSignal: _scroll,
                   onPointerUp: (_) => _drag = null,
                   onPointerCancel: (_) => _drag = null,
-                  child: GestureDetector(
+                  child: RawGestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() => _selected = null),
-                    dragStartBehavior: DragStartBehavior.down,
-                    onScaleStart: (_) => _lastScale = 1,
-                    onScaleUpdate: _move,
+                    gestures: {
+                      TapGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<
+                            TapGestureRecognizer
+                          >(
+                            TapGestureRecognizer.new,
+                            (tap) =>
+                                tap.onTap = () =>
+                                    setState(() => _selected = null),
+                          ),
+                      ScaleGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<
+                            ScaleGestureRecognizer
+                          >(ScaleGestureRecognizer.new, (scale) {
+                            // A drawer claims horizontal drags at touch slop.
+                            // Scale normally waits for twice that distance, so
+                            // claim the drag earlier only within this viewport.
+                            final slop =
+                                MediaQuery.gestureSettingsOf(context)
+                                    .touchSlop ??
+                                kTouchSlop;
+                            scale
+                              ..gestureSettings = DeviceGestureSettings(
+                                touchSlop: math.min(4.0, slop / 3),
+                              )
+                              ..dragStartBehavior = DragStartBehavior.down
+                              ..onStart = (_) {
+                                _lastScale = 1;
+                              }
+                              ..onUpdate = _move;
+                          }),
+                    },
                     child: CustomPaint(
                       painter: _Connections(
                         graph.edges,
@@ -458,6 +490,10 @@ class _GraphViewportState extends State<GraphViewport> {
   }
 
   Iterable<Widget> _nodes(List<Offset> positions) sync* {
+    final targetSize = switch (Theme.of(context).platform) {
+      TargetPlatform.android || TargetPlatform.iOS => 44.0,
+      _ => 30.0,
+    };
     final visible = (Offset.zero & _size).inflate(15);
     final lineHeight =
         (MediaQuery.textScalerOf(context).scale(12) * 1.22).ceilToDouble() + 1;
@@ -490,7 +526,11 @@ class _GraphViewportState extends State<GraphViewport> {
         lines--;
       }
       if (rect != null) occupied.add(rect);
-      final dot = Rect.fromCenter(center: position, width: 30, height: 30);
+      final dot = Rect.fromCenter(
+        center: position,
+        width: targetSize,
+        height: targetSize,
+      );
       final area = selected
           ? Offset.zero & _size
           : rect == null

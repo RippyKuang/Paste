@@ -465,6 +465,77 @@ void main() {
     expect(graph.layout().toSet(), hasLength(graph.nodes.length));
   });
 
+  testWidgets('Slow touch drag in the tablet graph stays in the open drawer', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(760, 960);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    const paper = LiteratureItem(id: 'root', title: 'Paper');
+    const other = LiteratureItem(id: 'linked', title: 'Other');
+    final graph = LiteratureGraph(
+      root: paper,
+      lookup: (id) => id == paper.id ? paper : other,
+      citations: vm.citations,
+      links: [
+        DocLinkModel(id: 'link', srcItemId: paper.id, dstItemId: other.id),
+      ],
+    );
+    final scaffold = GlobalKey<ScaffoldState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PasteTheme.light(),
+        home: Scaffold(
+          key: scaffold,
+          endDrawer: Drawer(
+            width: 340,
+            child: Column(
+              children: [
+                const SizedBox(height: 56),
+                Expanded(
+                  child: GraphViewport(graph: graph, onOpen: (_) {}),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    scaffold.currentState!.openEndDrawer();
+    await tester.pumpAndSettle();
+    final viewport = find.byType(GraphViewport);
+    final origin = tester.getTopLeft(viewport);
+    final node = find.byKey(const ValueKey('graph-node-root'));
+    final linked = find.byKey(const ValueKey('graph-node-linked'));
+    final start = tester.getCenter(node);
+    final still = tester.getCenter(linked);
+    Future<void> slowDrag(Offset from) async {
+      final gesture = await tester.startGesture(
+        from,
+        kind: ui.PointerDeviceKind.touch,
+      );
+      for (var step = 0; step < 18; step++) {
+        await gesture.moveBy(const Offset(4, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(tester.getTopLeft(viewport), origin);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(scaffold.currentState!.isEndDrawerOpen, isTrue);
+    }
+
+    await slowDrag(start);
+    expect(tester.getCenter(node).dx - start.dx, greaterThan(55));
+    expect(tester.getCenter(linked), still);
+    await slowDrag(origin + const Offset(20, 15));
+    expect(tester.getCenter(linked).dx - still.dx, greaterThan(55));
+    // Outside the graph, the standard drawer drag should still work.
+    await tester.dragFrom(origin + const Offset(30, -24), const Offset(260, 0));
+    await tester.pumpAndSettle();
+    expect(scaffold.currentState!.isEndDrawerOpen, isFalse);
+  });
+
   testWidgets('Phone graph includes indirect links, cycles, drag and pinch', (
     tester,
   ) async {
