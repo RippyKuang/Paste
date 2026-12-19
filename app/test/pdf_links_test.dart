@@ -17,6 +17,7 @@ import 'package:paste_app/ui/features/canvas/widgets/pdf_link_preview.dart';
 import 'package:paste_app/ui/features/canvas/widgets/reader_scrollbar.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import 'pdf_fixture.dart';
 import 'text_pdf.dart';
 
 const _paper = [
@@ -66,7 +67,7 @@ void main() {
   });
   late Directory dir;
   setUp(() => dir = Directory.systemTemp.createTempSync('paste_references_'));
-  tearDown(() => dir.deleteSync(recursive: true));
+  tearDown(() => deletePdfFixture(dir));
 
   test(
     'Numeric entries can span columns, without absorbing the next entry',

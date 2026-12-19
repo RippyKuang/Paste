@@ -16,6 +16,8 @@ import 'package:paste_app/ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'package:paste_app/ui/features/canvas/widgets/canvas_painters.dart';
 import 'package:pdfrx/pdfrx.dart' show Pdfrx, pdfrxFlutterInitialize;
 
+import 'pdf_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
@@ -45,7 +47,7 @@ void main() {
   tearDown(() {
     vm.dispose();
     ffi.dispose();
-    dir.deleteSync(recursive: true);
+    return deletePdfFixture(dir);
   });
   Future<CanvasStateModel> saved() => repo.loadCanvas(vm.item.id);
 

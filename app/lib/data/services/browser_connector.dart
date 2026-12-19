@@ -323,13 +323,21 @@ class BrowserConnector extends ChangeNotifier {
     File? pdf;
     RandomAccessFile? output;
     var size = 0;
+    var discarded = 0;
     try {
       await for (final chunk in request.timeout(const Duration(seconds: 15))) {
         var start = 0;
         if (article == null) {
           final end = chunk.indexOf(10);
           final length = end == -1 ? chunk.length : end;
-          if (metadata.length + length > maxMeta) throw const FormatException();
+          if (discarded > 0 || metadata.length + length > maxMeta) {
+            // Cancelling a request with unread bytes can reset the socket on
+            // Windows before the 400 reaches the extension. Drain only a
+            // bounded tail, never parsing or storing the rejected upload.
+            discarded += chunk.length;
+            if (discarded > maxMeta) throw const FormatException();
+            continue;
+          }
           metadata.add(chunk.sublist(0, length));
           if (end == -1) continue;
           final decoded = jsonDecode(utf8.decode(metadata.takeBytes()));
