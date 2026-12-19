@@ -6,6 +6,7 @@ File textPdf(
   String name,
   List<List<String>> pages, {
   Map<int, String> annotations = const {},
+  Map<int, String> graphics = const {},
 }) {
   final kids = [for (var i = 0; i < pages.length; i++) '${4 + i} 0 R']
       .join(' ');
@@ -18,10 +19,10 @@ File textPdf(
           '${annotations.containsKey(i) ? "/Annots [${annotations[i]}] " : ""}'
           '/Resources << /Font << /F1 3 0 R >> >> /Contents ${4 + pages.length + i} 0 R >>',
   ];
-  for (final lines in pages) {
+  for (final (index, lines) in pages.indexed) {
     final content =
         'BT /F1 12 Tf 60 735 Td 18 TL '
-        '${lines.map((s) => '($s) Tj T*').join(' ')} ET';
+        '${lines.map((s) => '($s) Tj T*').join(' ')} ET\n${graphics[index] ?? ''}';
     objects.add('<< /Length ${content.length} >>\nstream\n$content\nendstream');
   }
   final pdf = StringBuffer('%PDF-1.5\n');

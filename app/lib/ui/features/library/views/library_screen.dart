@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
@@ -14,13 +15,16 @@ import '../view_models/library_view_model.dart';
 import '../widgets/library_selection.dart';
 import '../widgets/mobile_library_view.dart';
 import '../widgets/reading_status.dart';
+import '../widgets/related_graph.dart';
 import '../widgets/related_items_pane.dart';
+
+typedef _TableColumns = ({double creator, double date, double? venue});
 
 /// Authentic Zotero 7 style 3-pane desktop library workbench:
 /// - Resizable Left Pane: `我的文库` hierarchical tree + bottom resizable Tag Selector
 /// - Center Pane: Zotero icon toolbar (Add/Import, Magic Wand DOI/arXiv, Attach PDF, right search box)
 ///   + high-density zebra-striped sortable data table (double-click opens paper tab, right-click context menu)
-/// - Collapsible Right Pane: tabbed `信息 | 分类与标签 | 相关` Zotero item inspector
+/// - Collapsible Right Pane: tabbed `信息 | 分类与标签 | 相关 | 关系图谱` item inspector
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen({
     super.key,
@@ -52,6 +56,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   // Resizable pane & column widths
   static const _itemIconsWidth = 40.0;
+  static const _attachmentWidth = 34.0;
+  static const _minTitleWidth = 88.0;
+  static const _minCreatorWidth = 100.0;
+  static const _minInspectorWidth = 270.0;
+  static const _minListWidth = 380.0;
   double _leftPaneWidth = 256.0;
   double _tagPaneHeight = 185.0;
   double _rightPaneWidth = 340.0;
@@ -185,16 +194,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           ),
                         ),
                       ),
-                body: _buildCenterPane(showVenueCol: false),
+                body: _buildCenterPane(width, allowVenue: false),
               );
             }
 
             // Expanded Desktop & Wide Landscape Tablet: Authentic Zotero 7 3-Pane Workbench
-            final showVenueCol =
-                width -
-                    _leftPaneWidth -
-                    (vm.showInspector ? _rightPaneWidth : 0) >
-                740;
+            // Keep the preferred width on window resize. Only an explicit
+            // divider drag changes it, starting from the visible edge.
+            final available = width - _leftPaneWidth - _VerticalSplitter.width;
+            final maxInspector = math.max(
+              _minInspectorWidth,
+              available - _VerticalSplitter.width - _minListWidth,
+            );
+            final inspector = math.min(_rightPaneWidth, maxInspector);
+            final listWidth = vm.showInspector
+                ? available - _VerticalSplitter.width - inspector
+                : available;
 
             return ColoredBox(
               color: PasteColors.surface,
@@ -214,17 +229,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     }),
                   ),
                   // Center Pane (Zotero Toolbar + High-Density Zebra Table)
-                  Expanded(child: _buildCenterPane(showVenueCol: showVenueCol)),
+                  Expanded(child: _buildCenterPane(listWidth)),
                   // Collapsible Right Zotero Item Pane
                   if (vm.showInspector) ...[
                     _VerticalSplitter(
                       onDrag: (dx) => setState(() {
-                        _rightPaneWidth =
-                            (_rightPaneWidth - dx).clamp(270.0, 500.0);
+                        final current = math.min(_rightPaneWidth, maxInspector);
+                        _rightPaneWidth = (current - dx).clamp(
+                          _minInspectorWidth,
+                          maxInspector,
+                        );
                       }),
                     ),
                     SizedBox(
-                      width: _rightPaneWidth,
+                      width: inspector,
                       child: ColoredBox(
                         color: PasteColors.sidebar,
                         child: _ZoteroItemInspector(
@@ -606,7 +624,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  Widget _buildCenterPane({required bool showVenueCol}) {
+  Widget _buildCenterPane(double width, {bool allowVenue = true}) {
+    // Reserve title space even when the inspector takes most of the window.
+    // Keep user-sized columns intact for when the list grows again.
+    final budget = width - _itemIconsWidth - _attachmentWidth -
+        2 * _ColumnResizeDivider.width - _minTitleWidth;
+    final date = math.min(_dateColWidth, budget - _minCreatorWidth);
+    final creator = math.min(_creatorColWidth, budget - date);
+    final showVenue = allowVenue &&
+        width > 740 &&
+        budget >= creator + date + _venueColWidth + _ColumnResizeDivider.width;
+    final columns = (
+      creator: creator,
+      date: date,
+      venue: showVenue ? _venueColWidth : null,
+    );
     final selected = vm.selectedItem;
     final count = vm.selectedCount;
     final trash = vm.scope == LibraryScope.trash;
@@ -869,7 +901,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           const LinearProgressIndicator(minHeight: 2),
 
         // Sticky Table Column Header (28px, Zotero-style sortable)
-        _buildTableHeader(showVenueCol: showVenueCol),
+        _buildTableHeader(columns),
 
         // High-Density Zebra Data Table Body
         Expanded(
@@ -888,7 +920,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         index: index,
                         isSelected: isSelected,
                         isHovered: isHovered,
-                        showVenueCol: showVenueCol,
+                        columns: columns,
                         searchHits: hits,
                       );
                     },
@@ -969,7 +1001,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  Widget _buildTableHeader({required bool showVenueCol}) {
+  Widget _buildTableHeader(_TableColumns columns) {
     return Container(
       height: 33,
       decoration: const BoxDecoration(
@@ -990,11 +1022,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _ColumnResizeDivider(
             onDrag: (dx) => setState(() {
-              _creatorColWidth = (_creatorColWidth - dx).clamp(100.0, 340.0);
+              _creatorColWidth = (columns.creator - dx).clamp(_minCreatorWidth, 340.0);
             }),
           ),
           SizedBox(
-            width: _creatorColWidth,
+            width: columns.creator,
             child: _SortHeaderCell(
               label: '创建者',
               field: LibrarySortField.creator,
@@ -1005,11 +1037,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           _ColumnResizeDivider(
             onDrag: (dx) => setState(() {
-              _dateColWidth = (_dateColWidth - dx).clamp(68.0, 150.0);
+              _dateColWidth = (columns.date - dx).clamp(68.0, 150.0);
             }),
           ),
           SizedBox(
-            width: _dateColWidth,
+            width: columns.date,
             child: _SortHeaderCell(
               label: '日期',
               field: LibrarySortField.year,
@@ -1018,14 +1050,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
               onTap: () => vm.setSort(LibrarySortField.year),
             ),
           ),
-          if (showVenueCol) ...[
+          if (columns.venue case final venueWidth?) ...[
             _ColumnResizeDivider(
               onDrag: (dx) => setState(() {
                 _venueColWidth = (_venueColWidth - dx).clamp(90.0, 280.0);
               }),
             ),
             SizedBox(
-              width: _venueColWidth,
+              width: venueWidth,
               child: _SortHeaderCell(
                 label: '出版物',
                 field: LibrarySortField.venue,
@@ -1036,7 +1068,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ],
           const SizedBox(
-            width: 34,
+            width: _attachmentWidth,
             child: Center(
               child: Icon(
                 Icons.attach_file_rounded,
@@ -1055,7 +1087,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     required int index,
     required bool isSelected,
     required bool isHovered,
-    required bool showVenueCol,
+    required _TableColumns columns,
     required List<SearchHit> searchHits,
   }) {
     final bgColor = isSelected
@@ -1131,7 +1163,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     ),
                   ),
                   SizedBox(
-                    width: _creatorColWidth,
+                    width: columns.creator,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                       child: Text(
@@ -1146,7 +1178,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     ),
                   ),
                   SizedBox(
-                    width: _dateColWidth,
+                    width: columns.date,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                       child: Text(
@@ -1160,9 +1192,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ),
                   ),
-                  if (showVenueCol)
+                  if (columns.venue case final venueWidth?)
                     SizedBox(
-                      width: _venueColWidth,
+                      width: venueWidth,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         child: Text(
@@ -1177,7 +1209,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ),
                   SizedBox(
-                    width: 34,
+                    width: _attachmentWidth,
                     child: Center(
                       child: vm.touchSelecting
                           ? SelectionCircle(
@@ -2434,6 +2466,7 @@ class _SortHeaderCell extends StatelessWidget {
 
 class _VerticalSplitter extends StatelessWidget {
   const _VerticalSplitter({required this.onDrag});
+  static const width = 4.0;
   final void Function(double dx) onDrag;
 
   @override
@@ -2444,7 +2477,7 @@ class _VerticalSplitter extends StatelessWidget {
         behavior: HitTestBehavior.translucent,
         onHorizontalDragUpdate: (d) => onDrag(d.delta.dx),
         child: Container(
-          width: 4,
+          width: width,
           color: Colors.transparent,
           child: Center(
             child: Container(width: 1, color: PasteColors.border),
@@ -2480,6 +2513,7 @@ class _HorizontalSplitter extends StatelessWidget {
 
 class _ColumnResizeDivider extends StatelessWidget {
   const _ColumnResizeDivider({required this.onDrag});
+  static const width = 5.0;
   final void Function(double dx) onDrag;
 
   @override
@@ -2490,7 +2524,7 @@ class _ColumnResizeDivider extends StatelessWidget {
         behavior: HitTestBehavior.translucent,
         onHorizontalDragUpdate: (d) => onDrag(d.delta.dx),
         child: Container(
-          width: 5,
+          width: width,
           height: 33,
           alignment: Alignment.center,
           child: Container(width: 1, height: 18, color: PasteColors.border),
@@ -2501,7 +2535,7 @@ class _ColumnResizeDivider extends StatelessWidget {
 }
 
 // =============================================================================
-// Collapsible Right Zotero Item Pane (`信息 | 分类与标签 | 相关`)
+// Collapsible Right Zotero Item Pane (`信息 | 分类与标签 | 相关 | 关系图谱`)
 // =============================================================================
 
 class _ZoteroItemInspector extends StatefulWidget {
@@ -2520,7 +2554,7 @@ class _ZoteroItemInspector extends StatefulWidget {
 }
 
 class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
-  int _tabIndex = 0; // 0: 信息, 1: 分类与标签, 2: 相关
+  int _tabIndex = 0;
   String? _boundItemId;
   LiteratureItem? _boundItem;
   final _titleCtrl = TextEditingController();
@@ -2628,7 +2662,7 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
 
     return Column(
       children: [
-        // Zotero-style compact 3-tab header
+        // Fit the tabs when the inspector is resized to its minimum width.
         Container(
           height: 40,
           padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -2638,22 +2672,23 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
           ),
           child: Row(
             children: [
-              _InspectorTabBtn(
-                label: '信息',
-                active: _tabIndex == 0,
-                onTap: () => setState(() => _tabIndex = 0),
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Row(
+                    children: [
+                      for (final (index, label) in
+                          const ['信息', '分类与标签', '相关', '关系图谱'].indexed)
+                        _InspectorTabBtn(
+                          label: label,
+                          active: _tabIndex == index,
+                          onTap: () => setState(() => _tabIndex = index),
+                        ),
+                    ],
+                  ),
+                ),
               ),
-              _InspectorTabBtn(
-                label: '分类与标签',
-                active: _tabIndex == 1,
-                onTap: () => setState(() => _tabIndex = 1),
-              ),
-              _InspectorTabBtn(
-                label: '相关',
-                active: _tabIndex == 2,
-                onTap: () => setState(() => _tabIndex = 2),
-              ),
-              const Spacer(),
               _ZoteroIconButton(
                 icon: Icons.open_in_new_rounded,
                 size: 18,
@@ -2667,7 +2702,12 @@ class _ZoteroItemInspectorState extends State<_ZoteroItemInspector> {
           child: switch (_tabIndex) {
             0 => _buildInfoTab(item),
             1 => _buildTaxonomyTab(item),
-            _ => RelatedItemsPane(
+            2 => RelatedItemsPane(
+              vm: widget.vm,
+              item: item,
+              onOpen: widget.onOpenCanvas,
+            ),
+            _ => RelatedGraph(
               vm: widget.vm,
               item: item,
               onOpen: widget.onOpenCanvas,

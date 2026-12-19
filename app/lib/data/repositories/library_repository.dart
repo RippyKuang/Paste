@@ -198,6 +198,14 @@ class LibraryRepository {
     return CitationBatch.fromJson(raw as Map<String, dynamic>);
   }
 
+  Future<List<DocLinkModel>> listDocLinks() async {
+    final raw = await _ffi.invokeInBackground('list_doc_links', {});
+    return (raw as List)
+        .cast<Map<String, dynamic>>()
+        .map(DocLinkModel.fromJson)
+        .toList();
+  }
+
   Future<ItemLinks> getItemLinks(String itemId) async {
     final raw =
         _ffi.invoke('get_item_links', {'itemId': itemId})

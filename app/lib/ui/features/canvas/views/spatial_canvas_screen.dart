@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
@@ -8,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pdfrx/pdfrx.dart' show PdfPageRenderCancellationToken;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../../data/services/android_platform_service.dart';
@@ -119,7 +121,7 @@ class SpatialCanvasScreen extends StatefulWidget {
 }
 
 class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final Ticker _wheelTicker;
   final _wheelX = _WheelAxis();
   final _wheelY = _WheelAxis();
@@ -168,6 +170,8 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   PdfLinkHit? _pressedLink;
   PdfLinkHit? _previewHit;
   String? _preview;
+  ui.Image? _previewImage;
+  PdfPageRenderCancellationToken? _previewRender;
   Timer? _previewTimer;
   Timer? _dismissTimer;
   int _linkRequest = 0;
@@ -181,6 +185,8 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   void initState() {
     super.initState();
     _wheelTicker = createTicker(_advanceWheel);
+    WidgetsBinding.instance.addObserver(this);
+    vm.setReaderActive(widget.isActiveTab);
     vm.addListener(_onVmChanged);
     if (Platform.isAndroid) {
       AndroidPlatformService.instance.setNativeStrokeListener(
@@ -194,6 +200,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   void didUpdateWidget(covariant SpatialCanvasScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isActiveTab != widget.isActiveTab) {
+      vm.setReaderActive(widget.isActiveTab);
       _stopWheel();
       _clearPreview(rebuild: false);
       if (widget.isActiveTab) _focusNode.requestFocus();
@@ -294,7 +301,11 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
   }
 
   @override
+  void didHaveMemoryPressure() => vm.releaseOffscreenPages();
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _clearPreview(rebuild: false);
     _wheelTicker.dispose();
     vm.removeListener(_onVmChanged);
@@ -814,6 +825,7 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
                 bounds: rect,
                 viewport: _viewportSize,
                 text: _preview!,
+                image: _previewImage,
                 external: _previewHit!.mark.url != null,
                 onTap: () {
                   if (_previewHit case final hit?) unawaited(_followLink(hit));
@@ -869,6 +881,10 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
     _previewHit = null;
     final visible = _preview != null;
     _preview = null;
+    _previewRender?.cancel();
+    _previewRender = null;
+    _previewImage?.dispose();
+    _previewImage = null;
     if (visible && mounted && rebuild) setState(() {});
   }
 
@@ -898,6 +914,23 @@ class _SpatialCanvasScreenState extends State<SpatialCanvasScreen>
       );
       if (!mounted || request != _linkRequest || entry == null) return;
       setState(() => _preview = vm.linkLabel(hit, entry));
+      final visual = entry.visual;
+      final page = vm.sourcePages.elementAtOrNull(entry.source);
+      if (visual == null || page == null) return;
+      final token = _previewRender = page.createCancellationToken();
+      try {
+        final image = await visual.render(page, token);
+        if (!mounted || request != _linkRequest || token.isCanceled) {
+          image?.dispose();
+          return;
+        }
+        setState(() => _previewImage = image);
+      } catch (error) {
+        // Keep the clickable page label if a malformed PDF cannot render.
+        debugPrint('PDF preview failed: $error');
+      } finally {
+        if (identical(_previewRender, token)) _previewRender = null;
+      }
     });
   }
 

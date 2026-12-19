@@ -410,8 +410,12 @@ impl PasteVault {
         Ok(())
     }
 
+    pub fn list_doc_links(&self) -> Vec<DocLink> {
+        self.catalog.lock().list_doc_links()
+    }
+
     pub fn get_item_links(&self, item_id: &str) -> ItemLinks {
-        let links = self.catalog.lock().list_doc_links();
+        let links = self.list_doc_links();
         let outgoing = links
             .iter()
             .filter(|l| l.src_item_id == item_id)

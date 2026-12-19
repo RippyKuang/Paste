@@ -217,6 +217,7 @@ impl PasteEngine {
                 self.vault.delete_doc_link(req_str(&args, "id")?)?;
                 Ok(json!(true))
             }
+            "list_doc_links" => Ok(serde_json::to_value(self.vault.list_doc_links())?),
             "get_item_links" => {
                 let item_id = req_str(&args, "itemId")?;
                 Ok(serde_json::to_value(self.vault.get_item_links(item_id))?)

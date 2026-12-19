@@ -5,6 +5,8 @@ import '../../../core/theme.dart';
 import '../view_models/library_view_model.dart';
 import 'library_selection.dart';
 import 'reading_status.dart';
+import 'related_graph.dart';
+import 'related_items_pane.dart';
 
 /// Compact phone / narrow-pane library workbench:
 /// - Navigation Drawer reuses the full Zotero collection tree & tag filter
@@ -593,12 +595,65 @@ class MobileLibraryView extends StatelessWidget {
     );
   }
 
+  // Compact layouts open papers directly and have no right inspector.
+  // Reuse the inspector panes from the existing item details menu.
+  Future<void> _showRelated(
+    BuildContext context,
+    LiteratureItem item, {
+    required bool graph,
+  }) async {
+    await vm.selectItem(item.id);
+    if (!context.mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      enableDrag: !graph,
+      builder: (ctx) => FractionallySizedBox(
+        heightFactor: .85,
+        child: SafeArea(
+          child: ListenableBuilder(
+            listenable: vm,
+            builder: (_, _) {
+              final current = vm.selectedItem;
+              if (current == null) return const Center(child: Text('未选择条目'));
+              void open(LiteratureItem target) {
+                Navigator.pop(ctx);
+                onOpenCanvas(target);
+              }
+
+              return Column(
+                children: [
+                  ListTile(
+                    title: Text(
+                      current.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: CloseButton(onPressed: () => Navigator.pop(ctx)),
+                  ),
+                  Expanded(
+                    child: graph
+                        ? RelatedGraph(vm: vm, item: current, onOpen: open)
+                        : RelatedItemsPane(vm: vm, item: current, onOpen: open),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _showQuickManageSheet(
     BuildContext context,
     LiteratureItem initialItem,
   ) async {
     final flatCols = _flattenCollections(vm.collectionTree);
-    final newTagCtrl = TextEditingController();
+    // The closing sheet can rebuild when the next sheet selects an item.
+    // Let the field own its controller until the reverse transition ends.
+    final newTag = GlobalKey<FormFieldState<String>>();
 
     await showModalBottomSheet<void>(
       context: context,
@@ -724,8 +779,8 @@ class MobileLibraryView extends StatelessWidget {
                       Row(
                         children: [
                           Expanded(
-                            child: TextField(
-                              controller: newTagCtrl,
+                            child: TextFormField(
+                              key: newTag,
                               decoration: const InputDecoration(
                                 hintText: '输入新标签名…',
                               ),
@@ -735,9 +790,10 @@ class MobileLibraryView extends StatelessWidget {
                           const SizedBox(width: 8),
                           FilledButton.tonal(
                             onPressed: () async {
-                              final name = newTagCtrl.text.trim();
+                              final name =
+                                  newTag.currentState?.value?.trim() ?? '';
                               if (name.isEmpty) return;
-                              newTagCtrl.clear();
+                              newTag.currentState?.reset();
                               await vm.createTag(name, '#2563EB');
                               final created = vm.tags
                                   .where((t) => t.name == name)
@@ -778,6 +834,15 @@ class MobileLibraryView extends StatelessWidget {
                               current.isStandaloneNote ? '打开笔记' : '打开精读',
                             ),
                           ),
+                        if (!isTrash)
+                          for (final graph in [false, true])
+                            OutlinedButton(
+                              onPressed: () {
+                                Navigator.of(ctx).pop();
+                                _showRelated(context, current, graph: graph);
+                              },
+                              child: Text(graph ? '关系图谱' : '相关'),
+                            ),
                         if (!isTrash && current.isStandaloneNote)
                           OutlinedButton.icon(
                             onPressed: () {
@@ -861,7 +926,6 @@ class MobileLibraryView extends StatelessWidget {
         },
       ),
     );
-    newTagCtrl.dispose();
   }
 }
 

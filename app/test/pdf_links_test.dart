@@ -11,6 +11,7 @@ import 'package:paste_app/domain/models/canvas_models.dart';
 import 'package:paste_app/ui/core/theme.dart';
 import 'package:paste_app/ui/features/canvas/view_models/canvas_view_model.dart';
 import 'package:paste_app/ui/features/canvas/view_models/pdf_links.dart';
+import 'package:paste_app/ui/features/canvas/view_models/pdf_visual_references.dart';
 import 'package:paste_app/ui/features/canvas/views/spatial_canvas_screen.dart';
 import 'package:paste_app/ui/features/canvas/widgets/pdf_link_preview.dart';
 import 'package:paste_app/ui/features/canvas/widgets/reader_scrollbar.dart';
@@ -198,11 +199,109 @@ void main() {
     },
   );
 
+  const figure =
+      'q 1 0 0 rg 60 650 210 55 re f Q '
+      'BT /F1 10 Tf 60 634 Td (Figure 1. A red rectangle.) Tj ET';
+
+  test('Visuals resolve by kind and number, crop real pixels and stay inside one PDF', () async {
+    final pdf = textPdf(
+      dir,
+      'visuals',
+      [
+        ['Compare Fig. 1, Table I, Eq. (1) and Figure 42.', 'See (1).'],
+        ['Body text.'],
+        [],
+        [],
+      ],
+      graphics: {
+        1: figure,
+        2:
+            'BT /F1 10 Tf 140 640 Td (TABLE I) Tj ET '
+            '60 630 240 1 re f 60 590 240 1 re f '
+            'BT /F1 11 Tf 90 608 Td (Sample data) Tj ET',
+        3: 'BT /F1 12 Tf 170 580 Td (a + b = c) Tj 330 0 Td ((1)) Tj ET',
+      },
+    );
+    final doc = await PdfDocument.openFile(pdf.path);
+    addTearDown(doc.dispose);
+    var reads = 0;
+    final pages = [...doc.pages, ...doc.pages];
+    final index = PdfLinkIndex(pages, (i) {
+      reads++;
+      return pages[i].loadText();
+    });
+    await index.prepare(4, (await pages[4].loadText())!);
+    final marks = index.onPage(4).where((m) => m.visual != null).toList();
+    expect(marks, hasLength(5));
+    expect(await index.resolve(marks[2], cancelled: () => true), isNull);
+    expect(reads, 0);
+    for (final (i, kind) in VisualKind.values.indexed) {
+      final target = (await index.resolve(marks[i]))!;
+      expect(target.source, 5 + i);
+      final visual = target.visual!;
+      expect(visual.key.kind, kind);
+      final page = pages[target.source];
+      final image = (await visual.render(
+        page,
+        page.createCancellationToken(),
+      ))!;
+      addTearDown(image.dispose);
+      expect(image.width, greaterThan(300));
+      expect(visual.content, isNotNull);
+      final repeat = (await visual.render(
+        page,
+        page.createCancellationToken(),
+      ))!;
+      addTearDown(repeat.dispose);
+      expect((repeat.width, repeat.height), (image.width, image.height));
+      if (kind == VisualKind.figure) {
+        final pixels = (await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        ))!.buffer.asUint8List();
+        final offset =
+            4 * (image.width * (image.height ~/ 3) + image.width ~/ 2);
+        expect(pixels.sublist(offset, offset + 4), [255, 0, 0, 255]);
+      }
+      if (kind == VisualKind.equation) expect(image.height, lessThan(100));
+    }
+    expect(await index.resolve(marks[3]), isNull);
+    expect((await index.resolve(marks.last))!.source, 7);
+    expect(reads, 3);
+  });
+
+  test('Chinese labels, figure panels and prose are distinct from captions and years', () {
+    final raw = _raw([
+      (50, 100, '如图 2(a)、表 3 和公式（4）所示。'),
+      (50, 124, 'Fig. 2 illustrates the result (2023).'),
+      (50, 160, '图 2：示意图'),
+      (50, 188, '表 3 数据'),
+      (475, 300, '（4）'),
+    ]);
+    final marks = visualMarks(raw, 600, 800).toList();
+    expect(marks.where((m) => m.caption).map((m) => m.key.number), [
+      '2',
+      '3',
+      '4',
+    ]);
+    expect(marks.where((m) => !m.caption).map((m) => m.key.number), [
+      '2',
+      '3',
+      '4',
+      '2',
+    ]);
+  });
+
   const size = Size(1060, 760);
   Future<CanvasViewModel> createReader() async {
     final ffi = PasteFfiService.open(dir.path);
     addTearDown(ffi.dispose);
-    final path = textPdf(dir, 'paper', _paper, annotations: _annotations).path;
+    final path = textPdf(
+      dir,
+      'paper',
+      _paper,
+      annotations: _annotations,
+      graphics: {1: figure},
+    ).path;
     final item = await LibraryRepository(ffi: ffi)
         .importPdf(path, fetchOnline: false);
     final vm = CanvasViewModel(
@@ -362,8 +461,32 @@ void main() {
         await pumpReader();
         expect(opened.single.toString(), 'https://example.org/Project');
         expect((vm.pan - before).distance, lessThan(.001));
-        await gesture.down(at(158));
-        await gesture.up();
+        if (mobile) {
+          await gesture.down(at(158));
+          await tester.pump(const Duration(milliseconds: 500));
+          await gesture.up();
+        } else {
+          await gesture.moveTo(at(158));
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+        final picture = find.descendant(
+          of: preview,
+          matching: find.byType(RawImage),
+        );
+        for (var i = 0; i < 80 && picture.evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        expect(picture, findsOneWidget);
+        expect(find.textContaining('图 1'), findsOneWidget);
+        expect(vm.reference, isNull);
+        expect(
+          tester.getRect(paper).contains(tester.getCenter(picture)),
+          isTrue,
+        );
+        await tester.tap(picture);
         await pumpReader();
         expect(vm.currentVisiblePage(viewport), 1);
         await tester.tap(find.text('返回第 1 页'));
